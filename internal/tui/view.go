@@ -8,6 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/Majik-Forest-Works/kauri/internal/config"
 	"github.com/Majik-Forest-Works/kauri/internal/core"
@@ -180,6 +181,9 @@ func (m *model) rootText() string {
 	if home, err := os.UserHomeDir(); err == nil && strings.HasPrefix(root, home+"/") {
 		root = "~" + strings.TrimPrefix(root, home)
 	}
+	if m.report.Problem != "" {
+		return root + errStyle.Render(" · missing")
+	}
 	return root
 }
 
@@ -307,36 +311,40 @@ func statusStyle(v state.View) lipgloss.Style {
 	}
 }
 
+// truncate shortens s to w terminal cells, ending in "…". Widths are counted
+// in cells, so wide characters such as CJK and emoji line up.
 func truncate(s string, w int) string {
 	if w <= 0 {
 		return ""
 	}
-	r := []rune(s)
-	if len(r) <= w {
+	if ansi.StringWidth(s) <= w {
 		return s
 	}
-	if w == 1 {
-		return "…"
-	}
-	return string(r[:w-1]) + "…"
+	return ansi.Truncate(s, w, "…")
 }
 
 // truncateLeft shortens s from the start, keeping its end: repository keys
 // end in the part that tells them apart, e.g. "…/team/app".
 func truncateLeft(s string, w int) string {
-	r := []rune(s)
 	if w <= 0 {
 		return ""
 	}
-	if len(r) <= w {
+	width := ansi.StringWidth(s)
+	if width <= w {
 		return s
 	}
-	return "…" + string(r[len(r)-w+1:])
+	// Cutting through a wide character keeps it whole, so cut one cell more
+	// when that happens.
+	for cut := width - w + 1; ; cut++ {
+		if t := ansi.TruncateLeft(s, cut, "…"); ansi.StringWidth(t) <= w {
+			return t
+		}
+	}
 }
 
 func pad(s string, w int) string {
 	s = truncate(s, w)
-	return s + strings.Repeat(" ", max(w-len([]rune(s)), 0))
+	return s + strings.Repeat(" ", max(w-ansi.StringWidth(s), 0))
 }
 
 // footer frames the key bar, or a prompt, between two horizontal rules, with
@@ -390,7 +398,7 @@ func (m *model) table(height int) string {
 	)
 	branchW := len("BRANCH")
 	for _, r := range m.report.Repos {
-		branchW = max(branchW, len(r.DefaultBranch))
+		branchW = max(branchW, ansi.StringWidth(r.DefaultBranch))
 	}
 	branchW = min(branchW, 16)
 	repoW := max(m.width-2-statusW-syncW-branchW-commitW-4*len(gap), 12)

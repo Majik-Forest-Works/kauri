@@ -1,5 +1,5 @@
 // Package gitx runs the user's git command for Kauri: never waiting for input
-// unless asked to, with a timeout, and with failures classified so that a host
+// unless asked to, with time limits, and with failures classified so that a host
 // being unreachable can be told apart from a problem that needs attention.
 package gitx
 
@@ -76,6 +76,8 @@ var networkErrors = []string{
 	"operation timed out",
 	"connection refused",
 	"connection reset by peer",
+	"operation too slow", // curl: http.lowSpeedTime reached
+	"not responding",     // ssh: "Timeout, server ... not responding."
 	"kex_exchange_identification",
 	"failed to connect to",
 	"couldn't connect to server",
@@ -138,18 +140,34 @@ func isCause(line string) bool {
 type Runner struct {
 	// Git is the git executable; "git" (looked up in PATH) when empty.
 	Git string
-	// Timeout limits each command. Zero means no limit.
+	// Timeout limits each command. For transfers (Options.Transfer) it is
+	// instead how long the connection may make no progress. Zero means no limit.
 	Timeout time.Duration
 
-	sshOnce sync.Once
-	sshCmd  string
+	mu     sync.Mutex
+	sshCmd map[string]string // the user's ssh command, by directory
 }
+
+// TransferLimit bounds a transfer that keeps making progress, however slowly,
+// so that a stuck sync cannot hold the sync lock forever.
+const TransferLimit = 6 * time.Hour
+
+// AllowedProtocols are the only transports git may use for Kauri: no ext::,
+// fd:: or other helpers, whatever a URL or the user's config says.
+const AllowedProtocols = "ssh:https:http:git:file"
 
 // Options change how a single command runs.
 type Options struct {
 	// Interactive attaches the terminal so ssh can ask about unknown host keys
 	// and git can show progress. Without it nothing can wait for input.
 	Interactive bool
+	// Remote marks a command that contacts the remote, so it gets the ssh
+	// options that make ssh fail instead of hanging or prompting.
+	Remote bool
+	// Transfer marks a fetch, which may take long on a big repository. It is
+	// stopped when it stalls for Timeout rather than after Timeout in total,
+	// up to TransferLimit.
+	Transfer bool
 }
 
 func (r *Runner) git() string {
@@ -159,54 +177,87 @@ func (r *Runner) git() string {
 	return "git"
 }
 
-// sshCommand is the ssh command the user's git would use, with batch mode
-// added so that ssh fails instead of prompting. Empty means leave it alone.
-func (r *Runner) sshCommand(interactive bool) string {
-	r.sshOnce.Do(func() {
-		if os.Getenv("GIT_SSH") != "" {
-			return // a custom GIT_SSH program does not take ssh options
-		}
-		base := os.Getenv("GIT_SSH_COMMAND")
-		if base == "" {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			out, err := exec.CommandContext(ctx, r.git(), "config", "--get", "core.sshCommand").Output()
-			if err == nil {
-				base = strings.TrimSpace(string(out))
-			}
-		}
-		if base == "" {
-			base = "ssh"
-		}
-		r.sshCmd = base
-	})
-	if r.sshCmd == "" {
+// userSSH is the ssh command the user's git would use in dir, so that
+// per-repository and conditional core.sshCommand settings keep working. Empty
+// means a GIT_SSH program, which takes no ssh options, so leave it alone.
+func (r *Runner) userSSH(dir string) string {
+	if os.Getenv("GIT_SSH_COMMAND") == "" && os.Getenv("GIT_SSH") != "" {
 		return ""
 	}
-	if interactive {
-		return r.sshCmd + " -o ConnectTimeout=30"
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if cmd, ok := r.sshCmd[dir]; ok {
+		return cmd
 	}
-	return r.sshCmd + " -o BatchMode=yes -o ConnectTimeout=30"
+	base := os.Getenv("GIT_SSH_COMMAND")
+	if base == "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		args := []string{"config", "--get", "core.sshCommand"}
+		if dir != "" {
+			args = append([]string{"-C", dir}, args...)
+		}
+		cmd := exec.CommandContext(ctx, r.git(), args...)
+		cmd.Env = r.baseEnv()
+		if out, err := cmd.Output(); err == nil {
+			base = strings.TrimSpace(string(out))
+		}
+	}
+	if base == "" {
+		base = "ssh"
+	}
+	if r.sshCmd == nil {
+		r.sshCmd = map[string]string{}
+	}
+	r.sshCmd[dir] = base
+	return base
 }
 
-func (r *Runner) env(interactive bool) []string {
+// sshCommand adds Kauri's options to the user's ssh command: fail instead of
+// prompting (unless interactive), give up on hosts that don't answer, and
+// notice dead connections during transfers.
+func (r *Runner) sshCommand(dir string, opts Options) string {
+	base := r.userSSH(dir)
+	if base == "" {
+		return ""
+	}
+	cmd := base
+	if !opts.Interactive {
+		cmd += " -o BatchMode=yes"
+	}
+	cmd += " -o ConnectTimeout=30 -o ServerAliveInterval=15"
+	if r.Timeout > 0 {
+		cmd += fmt.Sprintf(" -o ServerAliveCountMax=%d", max(int(r.Timeout/(15*time.Second)), 2))
+	}
+	return cmd
+}
+
+// baseEnv is the environment without anything that would point git at
+// another repository or change its language.
+func (r *Runner) baseEnv() []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		name, _, _ := strings.Cut(kv, "=")
 		switch name {
 		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
 			"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
-			"GIT_SSH_COMMAND", "LC_ALL", "LANGUAGE":
+			"GIT_SSH_COMMAND", "GIT_ALLOW_PROTOCOL", "LC_ALL", "LANGUAGE":
 			continue
 		}
 		env = append(env, kv)
 	}
 	// English messages, so that Classify understands them.
-	env = append(env, "LC_ALL=C", "LANGUAGE=C")
-	if ssh := r.sshCommand(interactive); ssh != "" {
-		env = append(env, "GIT_SSH_COMMAND="+ssh)
+	return append(env, "LC_ALL=C", "LANGUAGE=C", "GIT_ALLOW_PROTOCOL="+AllowedProtocols)
+}
+
+func (r *Runner) env(dir string, opts Options) []string {
+	env := r.baseEnv()
+	if opts.Remote {
+		if ssh := r.sshCommand(dir, opts); ssh != "" {
+			env = append(env, "GIT_SSH_COMMAND="+ssh)
+		}
 	}
-	if !interactive {
+	if !opts.Interactive {
 		env = append(env, "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never", "GIT_ASKPASS=", "SSH_ASKPASS=")
 	}
 	return env
@@ -220,18 +271,28 @@ func (r *Runner) Run(ctx context.Context, dir string, args ...string) (string, e
 
 // RunOpts is Run with options.
 func (r *Runner) RunOpts(ctx context.Context, dir string, opts Options, args ...string) (string, error) {
-	if r.Timeout > 0 {
+	limit := r.Timeout
+	var pre []string
+	if opts.Transfer {
+		limit = TransferLimit
+		if r.Timeout > 0 {
+			// Abort an https transfer that moves no data for Timeout. Servers
+			// send keepalives while they prepare a large pack.
+			pre = []string{"-c", "http.lowSpeedLimit=1", "-c", fmt.Sprintf("http.lowSpeedTime=%d", int(r.Timeout.Seconds()))}
+		}
+	}
+	if limit > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, r.Timeout)
+		ctx, cancel = context.WithTimeout(ctx, limit)
 		defer cancel()
 	}
 
-	full := args
+	full := append(pre, args...)
 	if dir != "" {
-		full = append([]string{"-C", dir}, args...)
+		full = append([]string{"-C", dir}, full...)
 	}
 	cmd := exec.CommandContext(ctx, r.git(), full...)
-	cmd.Env = r.env(opts.Interactive)
+	cmd.Env = r.env(dir, opts)
 	cmd.WaitDelay = 5 * time.Second
 
 	var stdout, stderr bytes.Buffer
@@ -242,12 +303,17 @@ func (r *Runner) RunOpts(ctx context.Context, dir string, opts Options, args ...
 		cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
 	} else {
 		cmd.Stderr = &stderr
-		// Its own process group, so a timeout also kills ssh and helpers.
+		// Its own process group, so stopping it also stops ssh and helpers.
+		// SIGTERM first lets git remove its lock files; whatever is left after
+		// WaitDelay is killed below.
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
 	}
 
 	err := cmd.Run()
+	if !opts.Interactive && ctx.Err() != nil && cmd.Process != nil {
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 	if err == nil {
 		return stdout.String(), nil
 	}
@@ -255,12 +321,17 @@ func (r *Runner) RunOpts(ctx context.Context, dir string, opts Options, args ...
 	ge := &Error{Args: full, Stderr: stderr.String(), Err: err, Kind: Classify(stderr.String())}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		ge.Err = ctxErr
-		if errors.Is(ctxErr, context.DeadlineExceeded) {
-			ge.Kind = KindNetwork
-			ge.Stderr = fmt.Sprintf("timed out after %s", r.Timeout)
-		} else {
+		switch {
+		case !errors.Is(ctxErr, context.DeadlineExceeded):
 			ge.Kind = KindOther
 			ge.Stderr = "cancelled"
+		case opts.Transfer:
+			// Still making progress after hours: not a host being down.
+			ge.Kind = KindOther
+			ge.Stderr = fmt.Sprintf("still running after %s; stopped", limit)
+		default:
+			ge.Kind = KindNetwork
+			ge.Stderr = fmt.Sprintf("timed out after %s", limit)
 		}
 	}
 	return stdout.String(), ge

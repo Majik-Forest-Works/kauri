@@ -144,7 +144,7 @@ func Load(path string) (*Config, error) {
 // lock so that concurrent updates are not lost. Nothing is saved if fn fails
 // or the result is invalid.
 func Update(path string, fn func(*Config) error) error {
-	return fileutil.Update(path, 0o644, func(old []byte) ([]byte, error) {
+	return fileutil.Update(path, 0o600, func(old []byte) ([]byte, error) {
 		c := Default()
 		if old != nil {
 			var err error

@@ -59,7 +59,7 @@ func (a *App) add(cmd *cobra.Command, url string) error {
 	})
 	if err != nil {
 		if cmd.Context().Err() != nil {
-			return ExitError{Code: 130}
+			return ExitError{Code: ExitInterrupted}
 		}
 		if res.Repo.URL == "" {
 			return err // failed before cloning started, e.g. a duplicate
@@ -148,11 +148,14 @@ func (a *App) listCommand() *cobra.Command {
 }
 
 func (a *App) syncCommand() *cobra.Command {
-	var scheduled bool
+	var scheduled, allowEmpty bool
 	cmd := &cobra.Command{
 		Use:   "sync [repo...]",
 		Short: "Bring mirrors up to date",
 		Long: "Bring all mirrors, or the named ones, up to date. Missing mirrors are cloned.\n\n" +
+			"If an origin has no branches or tags left but its mirror has some, the mirror is\n" +
+			"kept and the sync fails, as that is more often an accident than a wish. Use\n" +
+			"--allow-empty to empty the mirror too.\n\n" +
 			"Exits with status 1 if any repository could not be synced.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := a.load()
@@ -187,17 +190,25 @@ func (a *App) syncCommand() *cobra.Command {
 			if !scheduled {
 				opts.OnResult = a.printResult
 			}
+			opts.AllowEmptyOrigin = allowEmpty
 			results, err := a.svc.Sync(cmd.Context(), e, repos, opts)
 			if errors.Is(err, core.ErrSyncRunning) && scheduled {
 				a.svc.Log().Info("scheduled sync skipped: a sync is already running")
 				return nil // the run already in progress does the work
+			}
+			if errors.Is(err, core.ErrRootMissing) && scheduled {
+				// Reported by `kauri status`; try again an interval later
+				// rather than at every check.
+				a.svc.Log().Warn("scheduled sync skipped", "error", err)
+				a.svc.SkipScheduled()
+				return nil
 			}
 			if err != nil {
 				return err
 			}
 
 			if cmd.Context().Err() != nil {
-				return ExitError{Code: 130}
+				return ExitError{Code: ExitInterrupted}
 			}
 			if scheduled {
 				return nil
@@ -215,6 +226,7 @@ func (a *App) syncCommand() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&allowEmpty, "allow-empty", false, "let an origin with no branches or tags empty its mirror")
 	cmd.Flags().BoolVar(&scheduled, "scheduled", false, "run as the scheduled job: quiet, and no error if a sync is already running")
 	cmd.Flags().MarkHidden("scheduled")
 	return cmd
@@ -230,6 +242,9 @@ func (a *App) printResult(r syncer.Result) {
 		a.printf("✓ %s %s (%s)\n", r.Repo.Key(), verb, humanize.Duration(r.Duration))
 	default:
 		a.printf("✗ %s %s: %v\n", r.Repo.Key(), r.Status, r.Err)
+		if hint := core.Hint(r.Err); hint != "" && !r.Skipped {
+			a.printf("  %s\n", hint)
+		}
 	}
 }
 

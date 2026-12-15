@@ -232,7 +232,7 @@ func TestSyncWhileLocked(t *testing.T) {
 	h.mustRun("config", "set", "root", h.root)
 	h.mustRun("add", url)
 
-	l, err := lock.TryAcquire(filepath.Join(h.confDir, SyncLockName))
+	l, err := lock.TryAcquire(filepath.Join(h.confDir, core.SyncLockName))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,10 +383,11 @@ func TestArgumentErrors(t *testing.T) {
 		{[]string{"config", "set", "interval"}, "missing <value>\nUsage: kauri config set <setting> <value>"},
 		{[]string{"status", "--bogus"}, "unknown flag: --bogus\nUsage: kauri status"},
 		{[]string{"list", "extra"}, `unexpected argument "extra"`},
+		{[]string{"nope"}, `unknown command "nope"`},
 	}
 	for _, tt := range tests {
 		code, out := h.run("", tt.args...)
-		if code != 1 || !strings.Contains(out, tt.want) {
+		if code != 2 || !strings.Contains(out, tt.want) {
 			t.Errorf("kauri %v: exit %d:\n%s\nwant %q", tt.args, code, out, tt.want)
 		}
 	}
@@ -431,5 +432,116 @@ func TestScheduledSyncOnlyWhenDue(t *testing.T) {
 	h.mustRun("sync", "--scheduled")
 	if got := lastRun(); !got.Scheduled || !got.Started.After(first.Started) {
 		t.Errorf("scheduled run did not sync when due: %+v", got)
+	}
+}
+
+// A "URL" that git would read as an option must never reach git: an
+// --upload-pack value is a command git runs.
+func TestAddRefusesOptionInjection(t *testing.T) {
+	h := newHarness(t)
+	h.mustRun("config", "set", "root", h.root)
+	canary := filepath.Join(h.dir, "pwned")
+	bin := filepath.Join(h.dir, "evilbin")
+	os.MkdirAll(bin, 0o755)
+	os.WriteFile(filepath.Join(bin, "evil"), []byte("#!/bin/sh\ntouch "+canary+"\n"), 0o755)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+
+	for _, url := range []string{"--upload-pack=evil;:x", "ext::evil:x", "git@-oProxyCommand=evil:x"} {
+		if code, out := h.run("", "add", "--", url); code == 0 {
+			t.Errorf("add %q succeeded:\n%s", url, out)
+		}
+	}
+	if _, err := os.Stat(canary); err == nil {
+		t.Fatal("an injected command ran")
+	}
+	if entries, _ := os.ReadDir(h.root); len(entries) != 0 {
+		t.Errorf("rejected adds left files in the mirror folder: %v", entries)
+	}
+}
+
+func TestAddRefusesCredentialsInURL(t *testing.T) {
+	h := newHarness(t)
+	code, out := h.run("", "add", "https://user:s3cretTOKEN@example.com/acme/shop.git")
+	if code != 1 || !strings.Contains(out, "credential helper") || strings.Contains(out, "s3cretTOKEN") {
+		t.Errorf("exit %d:\n%s", code, out)
+	}
+	logs, _ := os.ReadFile(filepath.Join(h.logDir, "kauri.log"))
+	if strings.Contains(string(logs), "s3cretTOKEN") {
+		t.Error("the token was logged")
+	}
+}
+
+// A refused delete changes nothing: the repository stays configured.
+func TestRemoveDeleteRefusedKeepsRepo(t *testing.T) {
+	h := newHarness(t)
+	url, _ := h.origin("shop")
+	h.mustRun("config", "set", "root", h.root)
+	h.mustRun("add", url)
+	mirror := strings.TrimSpace(h.mustRun("path", "shop"))
+	os.RemoveAll(mirror)
+	os.MkdirAll(mirror, 0o755)
+	os.WriteFile(filepath.Join(mirror, "precious.txt"), []byte("not a mirror"), 0o644)
+
+	code, out := h.run("", "remove", "shop", "--delete", "--yes")
+	if code != 1 || !strings.Contains(out, "not a bare git repository") {
+		t.Errorf("remove --delete: exit %d:\n%s", code, out)
+	}
+	if out := h.mustRun("list"); !strings.Contains(out, "shop") {
+		t.Errorf("the repository was removed from the config although nothing was deleted:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(mirror, "precious.txt")); err != nil {
+		t.Error("a file that is not a mirror was deleted")
+	}
+}
+
+// A mirror folder that has disappeared, e.g. on a disconnected disk, is not
+// silently recreated.
+func TestSyncRefusesMissingRoot(t *testing.T) {
+	h := newHarness(t)
+	url, _ := h.origin("shop")
+	h.mustRun("config", "set", "root", h.root)
+	h.mustRun("add", url)
+	os.RemoveAll(h.root)
+
+	if code, out := h.run("", "sync"); code != 1 || !strings.Contains(out, "mirror folder is missing") {
+		t.Errorf("sync: exit %d:\n%s", code, out)
+	}
+	if _, err := os.Stat(h.root); !os.IsNotExist(err) {
+		t.Error("the missing mirror folder was recreated")
+	}
+	if code, out := h.run("", "status"); code != 1 || !strings.Contains(out, "mirror folder is missing") {
+		t.Errorf("status: exit %d:\n%s", code, out)
+	}
+	// The scheduled job doesn't fail every check; it waits an interval.
+	if code, out := h.run("", "sync", "--scheduled"); code != 0 {
+		t.Errorf("scheduled sync: exit %d:\n%s", code, out)
+	}
+	st, _ := state.Load(filepath.Join(h.confDir, "state.json"))
+	if st.LastScheduled.IsZero() {
+		t.Error("the skipped scheduled run was not recorded")
+	}
+
+	os.MkdirAll(h.root, 0o700)
+	h.mustRun("sync")
+}
+
+func TestSyncAllowEmpty(t *testing.T) {
+	h := newHarness(t)
+	url, path := h.origin("shop")
+	h.mustRun("config", "set", "root", h.root)
+	h.mustRun("add", url)
+	exec.Command("git", "-C", path, "update-ref", "-d", "refs/heads/main").Run()
+
+	code, out := h.run("", "sync")
+	if code != 1 || !strings.Contains(out, "no branches or tags") || !strings.Contains(out, "--allow-empty") {
+		t.Errorf("sync of an emptied origin: exit %d:\n%s", code, out)
+	}
+	h.mustRun("sync", "--allow-empty")
+}
+
+func TestVersionOutputsMatch(t *testing.T) {
+	h := newHarness(t)
+	if a, b := h.mustRun("version"), h.mustRun("--version"); a != b {
+		t.Errorf("kauri version = %q, kauri --version = %q", a, b)
 	}
 }

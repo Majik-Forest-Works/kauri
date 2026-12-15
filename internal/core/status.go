@@ -15,8 +15,16 @@ import (
 	"github.com/Majik-Forest-Works/kauri/internal/state"
 )
 
+// ReportVersion is the version of Report's JSON form (`kauri status --json`).
+// It changes only when a field is removed or changes meaning.
+const ReportVersion = 1
+
 // Report is the status of every configured repository.
 type Report struct {
+	Version int `json:"version"`
+	// Problem is a problem with Kauri as a whole, such as a missing mirror
+	// folder, or empty.
+	Problem       string       `json:"problem,omitempty"`
 	SyncRunning   bool         `json:"sync_running"`
 	LastRun       *state.Run   `json:"last_run,omitempty"`
 	LastScheduled time.Time    `json:"last_scheduled,omitzero"`
@@ -40,6 +48,7 @@ func (s *Service) Status(e *Env) (Report, error) {
 	}
 	now := s.Now()
 	rep := Report{
+		Version:       ReportVersion,
 		SyncRunning:   s.SyncRunning(),
 		LastRun:       st.LastRun,
 		LastScheduled: st.LastScheduled,
@@ -51,6 +60,10 @@ func (s *Service) Status(e *Env) (Report, error) {
 		rs := RepoStatus{View: v, URL: r.URL, Path: r.MirrorPath(e.Root), Healthy: v.Healthy()}
 		rep.Healthy = rep.Healthy && rs.Healthy
 		rep.Repos = append(rep.Repos, rs)
+	}
+	if err := s.checkRoot(e); err != nil {
+		rep.Problem = err.Error()
+		rep.Healthy = false
 	}
 	return rep, nil
 }
@@ -170,7 +183,7 @@ func (s *Service) agentProblems(e *Env, st agent.Status) []string {
 
 // ScheduledDue reports whether a run started by launchd should sync now: when
 // there has been no scheduled sync yet, or the last one started at least an
-// interval ago. Half a check period of tolerance keeps an hourly sync hourly
+// interval ago (or OfflineRetry ago, if it found every host unreachable). Half a check period of tolerance keeps an hourly sync hourly
 // when a check lands just before the hour is up. A last run in the future
 // (the clock was set back) counts as due.
 func (s *Service) ScheduledDue(e *Env) bool {
@@ -182,8 +195,25 @@ func (s *Service) ScheduledDue(e *Env) bool {
 		return true
 	}
 	elapsed := s.Now().Sub(st.LastScheduled)
-	return elapsed < 0 || elapsed >= time.Duration(e.Config.Interval)-agent.CheckEvery/2
+	if elapsed < 0 || elapsed >= time.Duration(e.Config.Interval)-agent.CheckEvery/2 {
+		return true
+	}
+	// A scheduled run that found every host unreachable, typically because
+	// it started before the network was up after waking, is retried sooner.
+	offline := st.LastRun != nil && st.LastRun.Scheduled && st.LastRun.Offline
+	return offline && elapsed >= OfflineRetry-agent.CheckEvery/2
 }
+
+// SkipScheduled records a scheduled run that could not start, so the next
+// attempt is an interval later rather than at the next check.
+func (s *Service) SkipScheduled() {
+	now := s.Now()
+	state.Update(s.StatePath(), func(st *state.State) { st.LastScheduled = now })
+}
+
+// OfflineRetry is how soon a scheduled sync that found every repository
+// unreachable is tried again.
+const OfflineRetry = 15 * time.Minute
 
 // NextScheduled estimates when the next scheduled sync will run: an interval
 // after the last one, give or take a check period. It returns false when that

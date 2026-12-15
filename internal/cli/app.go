@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -18,11 +19,9 @@ import (
 
 	"github.com/Majik-Forest-Works/kauri/internal/agent"
 	"github.com/Majik-Forest-Works/kauri/internal/core"
+	"github.com/Majik-Forest-Works/kauri/internal/repo"
 	"github.com/Majik-Forest-Works/kauri/internal/tui"
 )
-
-// SyncLockName is the lock file held for the whole of a sync run.
-const SyncLockName = core.SyncLockName
 
 // App holds what the commands share. Fields left empty get sensible defaults.
 type App struct {
@@ -51,13 +50,32 @@ type ExitError struct{ Code int }
 func (e ExitError) Error() string { return fmt.Sprintf("exit status %d", e.Code) }
 
 // Main runs the CLI with the process's arguments and returns the exit code.
+// Interrupted by a signal, it stops what it is doing and exits with 128 plus
+// the signal's number, as shells do.
 func Main(version string) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigs)
+	var got atomic.Int32
+	go func() {
+		if sig, ok := <-sigs; ok {
+			got.Store(int32(sig.(syscall.Signal)))
+			cancel()
+		}
+	}()
 
 	app := &App{Version: version}
-	return app.Execute(ctx, os.Args[1:])
+	code := app.Execute(ctx, os.Args[1:])
+	if sig := got.Load(); sig != 0 && code == ExitInterrupted {
+		return 128 + int(sig)
+	}
+	return code
 }
+
+// ExitInterrupted is the exit code of a command stopped by Ctrl-C.
+const ExitInterrupted = 130
 
 // Execute runs the CLI with args and returns the exit code.
 func (a *App) Execute(ctx context.Context, args []string) int {
@@ -73,8 +91,17 @@ func (a *App) Execute(ctx context.Context, args []string) int {
 	if errors.As(err, &exit) {
 		return exit.Code
 	}
+	var usage UsageError
+	if errors.As(err, &usage) || strings.HasPrefix(err.Error(), "unknown command") {
+		fmt.Fprintf(a.Stderr, "kauri: %v\n", err)
+		return 2
+	}
 	if changesSomething(args) && a.svc.Init() == nil {
-		a.svc.Log().Error("command failed", "args", strings.Join(args, " "), "error", err)
+		logged := make([]string, len(args))
+		for i, arg := range args {
+			logged[i] = repo.Redact(arg)
+		}
+		a.svc.Log().Error("command failed", "args", strings.Join(logged, " "), "error", err)
 	}
 	fmt.Fprintf(a.Stderr, "kauri: %v\n", err)
 	return 1
@@ -156,7 +183,7 @@ func (a *App) rootCommand() *cobra.Command {
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if !isTerminal(os.Stdin) || !isTerminal(os.Stdout) {
+			if !a.Interactive() || !isTerminal(os.Stdout) {
 				return cmd.Help()
 			}
 			if err := a.svc.Init(); err != nil {
@@ -169,6 +196,7 @@ func (a *App) rootCommand() *cobra.Command {
 	root.SetOut(a.Stdout)
 	root.SetErr(a.Stderr)
 	root.CompletionOptions.HiddenDefaultCmd = true
+	root.SetVersionTemplate("kauri {{.Version}}\n")
 	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
 		return usageError(cmd, err.Error())
 	})

@@ -20,7 +20,10 @@ func TestParse(t *testing.T) {
 		{"ssh://gitlab.client.com/team/app.git/", "gitlab.client.com/team/app"},
 		{"git+ssh://git@github.com/acme/shop.git", "github.com/acme/shop"},
 		{"https://github.com/acme/shop.git", "github.com/acme/shop"},
-		{"https://user:token@gitlab.com/group/sub/app", "gitlab.com/group/sub/app"},
+		{"http://git.internal:8080/team/app.git", "git.internal/team/app"},
+		{"git://example.org/project.git", "example.org/project"},
+		{"ssh://git@[::1]:2222/team/app.git", "::1/team/app"},
+		{"git@github.com:acme/shop.github.io.git", "github.com/acme/shop.github.io"},
 		{"file:///tmp/origins/shop.git", "local/tmp/origins/shop"},
 		{"  git@github.com:acme/shop.git  ", "github.com/acme/shop"},
 	}
@@ -52,6 +55,27 @@ func TestParseErrors(t *testing.T) {
 		"git@github.com:~user/shop.git",
 		"file://otherhost/repo.git",
 		"https://github.com/acme//shop.git",
+		// Things git could run or read as options.
+		"--upload-pack=touch /tmp/pwned;:x",
+		"-oProxyCommand=evil:x",
+		"ext::sh -c touch% /tmp/pwned:x",
+		"fd::17:x",
+		"ssh://-oProxyCommand=evil/x.git",
+		"git@-oProxyCommand=evil:x",
+		// Hosts and paths that would escape or confuse the mirror layout.
+		"..:foo",
+		".:foo",
+		".hidden:foo",
+		"host:acme/shop.git/inner.git",
+		"host:acme/sh*p",
+		"host:acme/sh[o]p",
+		"host:acme/sh?p",
+		`host\x:acme/shop`,
+		"git@github.com:acme/shop\n.git",
+		// Credentials, which would be stored and logged.
+		"https://user:token@gitlab.com/group/app.git",
+		"https://ghp_secret@github.com/acme/shop.git",
+		"ssh://git:password@example.com/app.git",
 	}
 	for _, u := range bad {
 		if r, err := Parse(u); err == nil {
@@ -115,5 +139,12 @@ func TestFind(t *testing.T) {
 	}
 	if _, err := Find(repos, ""); err == nil {
 		t.Error("Find(\"\") should fail")
+	}
+}
+
+func TestParseRedactsCredentials(t *testing.T) {
+	_, err := Parse("https://user:s3cret@gitlab.com/group/app.git")
+	if err == nil || strings.Contains(err.Error(), "s3cret") || strings.Contains(err.Error(), "user") {
+		t.Errorf("error = %v, want one without the credentials", err)
 	}
 }

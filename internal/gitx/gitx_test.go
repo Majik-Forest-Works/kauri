@@ -141,18 +141,97 @@ func TestRunTimeoutKillsProcessGroup(t *testing.T) {
 func TestEnv(t *testing.T) {
 	t.Setenv("GIT_SSH_COMMAND", "ssh -i ~/.ssh/kauri")
 	t.Setenv("GIT_DIR", "/somewhere")
-	r := &Runner{}
-	env := strings.Join(r.env(false), "\n")
-	for _, want := range []string{"GIT_SSH_COMMAND=ssh -i ~/.ssh/kauri -o BatchMode=yes -o ConnectTimeout=30", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"} {
+	t.Setenv("GIT_ALLOW_PROTOCOL", "ext")
+	r := &Runner{Timeout: 10 * time.Minute}
+	env := strings.Join(r.env("", Options{Remote: true}), "\n")
+	for _, want := range []string{
+		"GIT_SSH_COMMAND=ssh -i ~/.ssh/kauri -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=40",
+		"GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_ALLOW_PROTOCOL=" + AllowedProtocols,
+	} {
 		if !strings.Contains(env, want) {
 			t.Errorf("env lacks %q", want)
 		}
 	}
-	if strings.Contains(env, "GIT_DIR=") {
-		t.Error("GIT_DIR leaked into git's environment")
+	if strings.Contains(env, "GIT_DIR=") || strings.Contains(env, "GIT_ALLOW_PROTOCOL=ext") {
+		t.Error("the caller's GIT_DIR or GIT_ALLOW_PROTOCOL leaked into git's environment")
 	}
-	env = strings.Join(r.env(true), "\n")
+	env = strings.Join(r.env("", Options{Remote: true, Interactive: true}), "\n")
 	if strings.Contains(env, "BatchMode") || strings.Contains(env, "GIT_TERMINAL_PROMPT") {
 		t.Error("interactive env should allow prompts")
 	}
+	if env := strings.Join(r.env("", Options{}), "\n"); strings.Contains(env, "GIT_SSH_COMMAND") {
+		t.Error("a local command got an ssh command")
+	}
+}
+
+// A core.sshCommand set in the repository, as conditional includes and
+// per-repository config do, is used rather than the global one.
+func TestSSHCommandPerRepository(t *testing.T) {
+	isolateGitConfig(t)
+	ctx := context.Background()
+	r := &Runner{Timeout: time.Minute}
+	dir := filepath.Join(t.TempDir(), "mirror.git")
+	if _, err := r.Run(ctx, "", "init", "--bare", "-q", dir); err != nil {
+		t.Fatal(err)
+	}
+	argsFile := filepath.Join(t.TempDir(), "ssh-args")
+	fakeSSH := filepath.Join(t.TempDir(), "fake-ssh")
+	os.WriteFile(fakeSSH, []byte("#!/bin/sh\necho \"$@\" > "+argsFile+"\nexit 1\n"), 0o755)
+	r.Run(ctx, dir, "config", "core.sshCommand", fakeSSH+" -i work-key")
+	r.Run(ctx, dir, "config", "remote.origin.url", "ssh://git@example.invalid/acme/shop.git")
+
+	if _, err := r.RunOpts(ctx, dir, Options{Remote: true}, "ls-remote", "origin"); err == nil {
+		t.Fatal("ls-remote through the failing fake ssh succeeded")
+	}
+	got, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("the repository's ssh command was not used: %v", err)
+	}
+	if !strings.Contains(string(got), "-i work-key -o BatchMode=yes") {
+		t.Errorf("ssh args = %q", got)
+	}
+}
+
+// Transports outside AllowedProtocols are refused even when configured.
+func TestProtocolAllowList(t *testing.T) {
+	isolateGitConfig(t)
+	ctx := context.Background()
+	r := &Runner{Timeout: time.Minute}
+	dir := filepath.Join(t.TempDir(), "mirror.git")
+	r.Run(ctx, "", "init", "--bare", "-q", dir)
+	canary := filepath.Join(t.TempDir(), "pwned")
+	r.Run(ctx, dir, "config", "protocol.ext.allow", "always")
+	r.Run(ctx, dir, "config", "remote.origin.url", "ext::sh -c touch% "+canary)
+	_, err := r.RunOpts(ctx, dir, Options{Remote: true}, "ls-remote", "origin")
+	if err == nil {
+		t.Error("ext:: transport was allowed")
+	}
+	if _, statErr := os.Stat(canary); statErr == nil {
+		t.Error("ext:: transport ran its command")
+	}
+}
+
+func TestTransferStopsAtStallNotTotalTime(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "args")
+	fake := filepath.Join(dir, "fake-git")
+	os.WriteFile(fake, []byte("#!/bin/sh\necho \"$@\" > "+argsFile+"\nsleep 3\n"), 0o755)
+
+	r := &Runner{Git: fake, Timeout: 1 * time.Second}
+	if _, err := r.RunOpts(context.Background(), "", Options{Transfer: true}, "fetch", "origin"); err != nil {
+		t.Errorf("a transfer was stopped by the per-command timeout: %v", err)
+	}
+	args, _ := os.ReadFile(argsFile)
+	if !strings.Contains(string(args), "http.lowSpeedLimit=1 -c http.lowSpeedTime=1 fetch origin") {
+		t.Errorf("args = %q", args)
+	}
+}
+
+// isolateGitConfig hides the developer's own git config from a test.
+func isolateGitConfig(t *testing.T) {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_SSH_COMMAND", "")
+	t.Setenv("GIT_SSH", "")
 }

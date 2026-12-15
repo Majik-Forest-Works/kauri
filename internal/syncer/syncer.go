@@ -3,6 +3,8 @@ package syncer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Majik-Forest-Works/kauri/internal/gitx"
+	"github.com/Majik-Forest-Works/kauri/internal/lock"
 	"github.com/Majik-Forest-Works/kauri/internal/repo"
 	"github.com/Majik-Forest-Works/kauri/internal/state"
 )
@@ -24,7 +27,22 @@ import (
 // refs such as refs/pull/* and refs/merge-requests/* are left out.
 var Refspecs = []string{"+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"}
 
-const tmpMarker = ".kauri-tmp-"
+// TmpDir is the directory under the root where new mirrors are cloned before
+// being moved into place.
+const TmpDir = ".kauri-tmp"
+
+// MirrorConfig is set in every mirror. Reflogs record every ref update, so a
+// force-pushed branch's earlier commits stay recoverable, and stay
+// referenced so git's garbage collection keeps them.
+var MirrorConfig = [][2]string{
+	{"core.logAllRefUpdates", "always"},
+	{"gc.reflogExpire", "never"},
+	{"gc.reflogExpireUnreachable", "never"},
+}
+
+// ErrOriginEmpty is returned when the origin has no branches or tags but the
+// mirror has some, and the sync was not told to allow that.
+var ErrOriginEmpty = errors.New("the origin has no branches or tags, so the mirror was kept as it was")
 
 // Syncer creates and updates mirrors under Root.
 type Syncer struct {
@@ -35,6 +53,10 @@ type Syncer struct {
 	StatePath string
 	Log       *slog.Logger
 	Now       func() time.Time
+	// AllowEmptyOrigin lets an origin with no branches or tags empty a mirror
+	// that has some. Without it such a sync fails and the mirror is kept,
+	// since an emptied origin is more often an accident than a wish.
+	AllowEmptyOrigin bool
 }
 
 // Result is the outcome of syncing one repository.
@@ -134,6 +156,9 @@ func (s *Syncer) finish(res Result, start time.Time) Result {
 
 func (s *Syncer) clone(ctx context.Context, r repo.Repo, interactive bool, res *Result) error {
 	path := s.MirrorPath(r)
+	if !within(s.Root, path) {
+		return fmt.Errorf("%s is outside the mirror folder %s", path, s.Root)
+	}
 
 	if _, err := os.Stat(path); err == nil {
 		if err := s.checkAdoptable(ctx, path, r); err != nil {
@@ -144,52 +169,84 @@ func (s *Syncer) clone(ctx context.Context, r repo.Repo, interactive bool, res *
 		return err
 	}
 
-	parent := filepath.Dir(path)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
+	// Clone under <root>/.kauri-tmp, holding a lock for this repository so a
+	// concurrent clone of it waits rather than clashing, and move the mirror
+	// into place only once it is complete.
+	tmpRoot := filepath.Join(s.Root, TmpDir)
+	if err := os.MkdirAll(tmpRoot, 0o700); err != nil {
 		return err
+	}
+	id := tmpID(r)
+	l, err := lock.Acquire(filepath.Join(tmpRoot, id+".lock"))
+	if err != nil {
+		return err
+	}
+	defer l.Release()
+	if _, err := os.Stat(path); err == nil {
+		return fmt.Errorf("%s appeared while waiting to clone; not replacing it", path)
 	}
 	// Leftovers of an interrupted clone of this repository.
-	if old, _ := filepath.Glob(path + tmpMarker + "*"); len(old) > 0 {
-		for _, dir := range old {
-			os.RemoveAll(dir)
+	if entries, err := os.ReadDir(tmpRoot); err == nil {
+		for _, e := range entries {
+			if e.IsDir() && strings.HasPrefix(e.Name(), id+"-") {
+				os.RemoveAll(filepath.Join(tmpRoot, e.Name()))
+			}
 		}
 	}
-	tmp, err := os.MkdirTemp(parent, filepath.Base(path)+tmpMarker)
+	tmp, err := os.MkdirTemp(tmpRoot, id+"-")
 	if err != nil {
 		return err
 	}
-	ok := false
-	defer func() {
-		if !ok {
-			os.RemoveAll(tmp)
-		}
-	}()
+	defer os.RemoveAll(tmp)
 
-	// Mirrors must use the origin's hash format (SHA-1 or SHA-256). This is
-	// also the first contact with the host, so an interactive add asks about an
-	// unknown host key here.
-	out, err := s.Git.RunOpts(ctx, "", gitx.Options{Interactive: interactive}, "ls-remote", "--symref", r.URL, "HEAD")
+	// Mirrors must use the origin's hash format (SHA-1 or SHA-256), so ask the
+	// origin first, from a scratch repository: the URL then never appears on
+	// git's command line, and the user's per-repository ssh settings apply.
+	// This is also the first contact with the host, so an interactive add asks
+	// about an unknown host key here.
+	probe := filepath.Join(tmp, "probe.git")
+	if _, err := s.Git.Run(ctx, "", "init", "--bare", "--quiet", probe); err != nil {
+		return err
+	}
+	if _, err := s.Git.Run(ctx, probe, "config", "remote.origin.url", r.URL); err != nil {
+		return err
+	}
+	out, err := s.Git.RunOpts(ctx, probe, gitx.Options{Interactive: interactive, Remote: true}, "ls-remote", "--symref", "origin", "HEAD")
 	if err != nil {
 		return err
 	}
+
+	mirror := filepath.Join(tmp, "mirror.git")
 	initArgs := []string{"init", "--bare", "--quiet"}
 	if format := objectFormat(out); format != "" {
 		initArgs = append(initArgs, "--object-format="+format)
 	}
-	if _, err := s.Git.Run(ctx, "", append(initArgs, tmp)...); err != nil {
+	if _, err := s.Git.Run(ctx, "", append(initArgs, mirror)...); err != nil {
 		return err
 	}
-	if err := s.update(ctx, tmp, r.URL, interactive, res); err != nil {
+	if err := s.update(ctx, mirror, r.URL, interactive, res); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
 	if _, err := os.Stat(path); err == nil {
 		return fmt.Errorf("%s appeared while cloning; not replacing it", path)
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	ok = true
-	return nil
+	return os.Rename(mirror, path)
+}
+
+// tmpID names r's clone in TmpDir: a hash of its key, so any key gives a
+// short name that is safe on disk.
+func tmpID(r repo.Repo) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(r.Key())))
+	return hex.EncodeToString(sum[:8])
+}
+
+// within reports whether path is inside dir (and not dir itself).
+func within(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
 // checkAdoptable allows an existing directory at path to be used as r's
@@ -218,18 +275,22 @@ func (s *Syncer) update(ctx context.Context, dir, url string, interactive bool, 
 	if err := s.configure(ctx, dir, url); err != nil {
 		return err
 	}
-	opts := gitx.Options{Interactive: interactive}
+	opts := gitx.Options{Interactive: interactive, Remote: true}
 
-	out, err := s.Git.RunOpts(ctx, dir, opts, "ls-remote", "--symref", "origin", "HEAD")
+	out, err := s.Git.RunOpts(ctx, dir, opts, "ls-remote", "--symref", "origin", "HEAD", "refs/heads/*", "refs/tags/*")
 	if err != nil {
 		return err
 	}
 	branch := parseSymref(out)
+	if !s.AllowEmptyOrigin && !hasRefs(out) && !s.isEmpty(ctx, dir) {
+		return ErrOriginEmpty
+	}
 
 	fetch := []string{"fetch", "--prune", "--quiet"}
 	if interactive {
 		fetch = []string{"fetch", "--prune", "--progress"}
 	}
+	opts.Transfer = true
 	if _, err := s.Git.RunOpts(ctx, dir, opts, append(fetch, "origin")...); err != nil {
 		return err
 	}
@@ -252,8 +313,16 @@ func (s *Syncer) update(ctx context.Context, dir, url string, interactive bool, 
 	return nil
 }
 
-// configure points origin at url with Kauri's refspecs, writing only what differs.
+// configure points origin at url with Kauri's refspecs and sets
+// MirrorConfig, writing only what differs.
 func (s *Syncer) configure(ctx context.Context, dir, url string) error {
+	for _, kv := range MirrorConfig {
+		if cur, _ := s.Git.Run(ctx, dir, "config", "--get", kv[0]); strings.TrimSpace(cur) != kv[1] {
+			if _, err := s.Git.Run(ctx, dir, "config", kv[0], kv[1]); err != nil {
+				return err
+			}
+		}
+	}
 	current, _ := s.Git.Run(ctx, dir, "config", "--get", "remote.origin.url")
 	if strings.TrimSpace(current) != url {
 		if _, err := s.Git.Run(ctx, dir, "config", "remote.origin.url", url); err != nil {
@@ -271,6 +340,18 @@ func (s *Syncer) configure(ctx context.Context, dir, url string) error {
 		}
 	}
 	return nil
+}
+
+// hasRefs reports whether ls-remote output lists any branch or tag.
+func hasRefs(out string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		_, ref, ok := strings.Cut(line, "\t")
+		if ok && !strings.HasPrefix(line, "ref: ") &&
+			(strings.HasPrefix(ref, "refs/heads/") || strings.HasPrefix(ref, "refs/tags/")) {
+			return true
+		}
+	}
+	return false
 }
 
 // objectFormat infers the hash format from object IDs in ls-remote output:
@@ -311,6 +392,8 @@ func parseSymref(out string) string {
 type RunOptions struct {
 	// Scheduled marks the run as started by launchd, for the state file.
 	Scheduled bool
+	// AllowEmptyOrigin sets Syncer.AllowEmptyOrigin for this run.
+	AllowEmptyOrigin bool
 	// OnStart and OnResult, when set, are called as each repository starts and
 	// finishes. Calls are never concurrent.
 	OnStart  func(repo.Repo)
@@ -322,6 +405,11 @@ type RunOptions struct {
 // its remaining repositories are skipped. Repositories not finished because
 // ctx was cancelled are left out of the results and keep their previous state.
 func (s *Syncer) Run(ctx context.Context, repos []repo.Repo, opts RunOptions) []Result {
+	if opts.AllowEmptyOrigin && !s.AllowEmptyOrigin {
+		c := *s
+		c.AllowEmptyOrigin = true
+		s = &c
+	}
 	workers := min(max(s.Concurrency, 1), max(len(repos), 1))
 	s.recordRun(func(st *state.State) {
 		st.LastRun = &state.Run{Started: s.now(), Scheduled: opts.Scheduled}
@@ -391,17 +479,23 @@ func (s *Syncer) Run(ctx context.Context, repos []repo.Repo, opts RunOptions) []
 	close(jobs)
 	wg.Wait()
 
-	s.recordRun(func(st *state.State) {
-		if st.LastRun != nil {
-			st.LastRun.Finished = s.now()
-		}
-	})
 	out := make([]Result, 0, len(repos))
+	unreachable := 0
 	for _, r := range results {
 		if r != nil {
 			out = append(out, *r)
+			if r.Status == state.StatusUnreachable {
+				unreachable++
+			}
 		}
 	}
+	offline := len(out) > 0 && unreachable == len(out)
+	s.recordRun(func(st *state.State) {
+		if st.LastRun != nil {
+			st.LastRun.Finished = s.now()
+			st.LastRun.Offline = offline
+		}
+	})
 	s.log().Info("sync finished", "synced", len(out))
 	return out
 }

@@ -183,6 +183,9 @@ func (s *Service) Sync(ctx context.Context, e *Env, repos []repo.Repo, opts sync
 	}
 	defer l.Release()
 
+	if err := s.checkRoot(e); err != nil {
+		return nil, err
+	}
 	if full {
 		// Forget repositories that are no longer configured.
 		keys := make([]string, len(e.Repos))
@@ -196,6 +199,29 @@ func (s *Service) Sync(ctx context.Context, e *Env, repos []repo.Repo, opts sync
 	return s.Syncer(e).Run(ctx, repos, opts), nil
 }
 
+// checkRoot refuses to sync into a mirror folder that has disappeared while
+// repositories had been synced into it, as when it is on a disk that isn't
+// connected: syncing would quietly start again from nothing, elsewhere.
+func (s *Service) checkRoot(e *Env) error {
+	if _, err := os.Stat(e.Root); !errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	st, err := state.Load(s.StatePath())
+	if err != nil {
+		return nil
+	}
+	for _, r := range e.Repos {
+		if rs := st.Repos[r.Key()]; rs != nil && !rs.LastSuccess.IsZero() {
+			return fmt.Errorf("%w: %s. If it is on a disk that isn't connected, connect it. "+
+				"To start again from nothing, create the folder", ErrRootMissing, e.Root)
+		}
+	}
+	return nil
+}
+
+// ErrRootMissing is returned when the mirror folder has gone missing.
+var ErrRootMissing = errors.New("the mirror folder is missing")
+
 // Add clones r's mirror and, once that has succeeded, adds r to the config.
 // onClone, if set, is called with the mirror path before cloning starts.
 func (s *Service) Add(ctx context.Context, r repo.Repo, interactive bool, onClone func(path string)) (syncer.Result, error) {
@@ -205,6 +231,9 @@ func (s *Service) Add(ctx context.Context, r repo.Repo, interactive bool, onClon
 	}
 	// Check for a duplicate before spending time on the clone.
 	if err := e.Config.Add(r); err != nil {
+		return syncer.Result{}, err
+	}
+	if err := s.checkRoot(e); err != nil {
 		return syncer.Result{}, err
 	}
 	sy := s.Syncer(e)
@@ -238,12 +267,16 @@ func Hint(err error) string {
 		msg = strings.ToLower(ge.Stderr)
 	}
 	switch {
+	case strings.Contains(msg, strings.ToLower(syncer.ErrOriginEmpty.Error())):
+		return "If the origin was emptied on purpose, run `kauri sync --allow-empty <repo>` to empty the mirror too."
 	case strings.Contains(msg, "host key verification failed"):
 		return "ssh does not know this host's key yet. Run `kauri add` from a terminal, or connect once with ssh to accept it."
-	case strings.Contains(msg, "permission denied"):
+	case strings.Contains(msg, "permission denied (publickey"):
 		return "Check that your SSH key has access to this repository."
 	case strings.Contains(msg, "repository not found"), strings.Contains(msg, "does not appear to be a git repository"):
 		return "Check the URL, and that your account has access to the repository."
+	case strings.Contains(msg, "permission denied"):
+		return "Check that you can write to the mirror folder (`kauri config get root`)."
 	}
 	return ""
 }
@@ -260,6 +293,10 @@ func (s *Service) Remove(ctx context.Context, e *Env, r repo.Repo, deleteFiles b
 			return err
 		}
 		defer l.Release()
+		// Check before changing the config, so a refusal changes nothing.
+		if err := checkDeletable(ctx, e.Root, path); err != nil {
+			return err
+		}
 	}
 
 	if err := config.Update(s.ConfigPath(), func(c *config.Config) error {
@@ -283,11 +320,11 @@ func (s *Service) Remove(ctx context.Context, e *Env, r repo.Repo, deleteFiles b
 	return nil
 }
 
-// deleteMirror removes a mirror, but only if it really is a bare repository
-// inside root, then removes parent directories left empty.
-func deleteMirror(ctx context.Context, root, path string) error {
+// checkDeletable refuses to delete anything but a bare repository inside
+// root. A path that doesn't exist is fine: there is nothing to delete.
+func checkDeletable(ctx context.Context, root, path string) error {
 	rel, err := filepath.Rel(root, path)
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("refusing to delete %s: it is not inside %s", path, root)
 	}
 	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
@@ -295,6 +332,15 @@ func deleteMirror(ctx context.Context, root, path string) error {
 	}
 	if !(&gitx.Runner{}).IsBareRepo(ctx, path) {
 		return fmt.Errorf("refusing to delete %s: it is not a bare git repository", path)
+	}
+	return nil
+}
+
+// deleteMirror removes a mirror, if checkDeletable allows it, then removes
+// parent directories left empty.
+func deleteMirror(ctx context.Context, root, path string) error {
+	if err := checkDeletable(ctx, root, path); err != nil {
+		return err
 	}
 	if err := os.RemoveAll(path); err != nil {
 		return err

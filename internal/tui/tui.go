@@ -552,7 +552,7 @@ func (m *model) installAgent() tea.Cmd {
 		if _, err := svc.InstallAgent(ctx, env); err != nil {
 			return opDoneMsg{err: err}
 		}
-		return opDoneMsg{msg: fmt.Sprintf("Installed the launchd job. It syncs every %s and at login.",
+		return opDoneMsg{msg: fmt.Sprintf("Installed the launchd job. It syncs every %s.",
 			config.FormatDuration(time.Duration(env.Config.Interval)))}
 	}
 }

@@ -53,6 +53,9 @@ func (a *App) statusCommand() *cobra.Command {
 }
 
 func (a *App) printStatus(rep core.Report, now time.Time) {
+	if rep.Problem != "" {
+		a.printf("%s\n\n", rep.Problem)
+	}
 	if len(rep.Repos) == 0 {
 		a.printf("No repositories yet. Add one with: kauri add <git-url>\n")
 		return

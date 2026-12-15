@@ -64,3 +64,28 @@ func TestScheduledDue(t *testing.T) {
 		}
 	}
 }
+
+func TestScheduledDueRetriesSoonerWhenOffline(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	svc := &Service{ConfigDir: dir, LogDir: dir, Now: func() time.Time { return now }}
+	e := &Env{Config: config.Default()} // interval 1h
+
+	for _, tt := range []struct {
+		ago     time.Duration
+		offline bool
+		want    bool
+	}{
+		{5 * time.Minute, true, false},
+		{15 * time.Minute, true, true},
+		{15 * time.Minute, false, false},
+	} {
+		state.Update(svc.StatePath(), func(s *state.State) {
+			s.LastScheduled = now.Add(-tt.ago)
+			s.LastRun = &state.Run{Started: s.LastScheduled, Scheduled: true, Offline: tt.offline}
+		})
+		if got := svc.ScheduledDue(e); got != tt.want {
+			t.Errorf("%v ago, offline %v: due = %v, want %v", tt.ago, tt.offline, got, tt.want)
+		}
+	}
+}

@@ -34,6 +34,9 @@ type Run struct {
 	Started   time.Time `json:"started"`
 	Finished  time.Time `json:"finished,omitzero"`
 	Scheduled bool      `json:"scheduled"`
+	// Offline is set when every repository attempted was unreachable, as when
+	// a sync starts before the network is up after waking.
+	Offline bool `json:"offline,omitempty"`
 }
 
 // Repo is the stored state of one repository.
@@ -95,7 +98,7 @@ func Load(path string) (*State, error) {
 // Update applies fn to the state on disk and saves it, holding a lock so that
 // concurrent updates from the CLI, TUI and scheduled syncs are not lost.
 func Update(path string, fn func(*State)) error {
-	return fileutil.Update(path, 0o644, func(old []byte) ([]byte, error) {
+	return fileutil.Update(path, 0o600, func(old []byte) ([]byte, error) {
 		s, err := parse(old)
 		if err != nil {
 			// A corrupt state file only loses history; start again rather than
@@ -145,7 +148,9 @@ func (s *State) Retain(keys []string) {
 
 // View is a repository's state as shown to the user.
 type View struct {
-	Key     string `json:"key"`
+	Key string `json:"key"`
+	// Status is the stored status, or "new". It deliberately takes the place
+	// of the embedded Repo.Status, in Go code and in JSON alike.
 	Status  Status `json:"status"`
 	Stale   bool   `json:"stale"`
 	Syncing bool   `json:"syncing"`

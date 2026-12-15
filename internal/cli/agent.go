@@ -41,9 +41,9 @@ func (a *App) agentCommand() *cobra.Command {
 				return err
 			}
 			a.printf("Installed the launchd job %s.\n", agent.Label)
-			a.printf("It syncs every %s and at login, using %s.\n",
+			a.printf("It syncs every %s, using %s.\n",
 				config.FormatDuration(time.Duration(e.Config.Interval)), spec.Program)
-			a.printf("It checks every %s whether a sync is due, so a sync missed during sleep runs soon after waking.\n",
+			a.printf("It checks every %s, at login and now whether a sync is due, so a sync missed during sleep runs soon after waking.\n",
 				config.FormatDuration(spec.Every))
 			if len(e.Repos) == 0 {
 				a.printf("There are no repositories yet. Add one with: kauri add <git-url>\n")

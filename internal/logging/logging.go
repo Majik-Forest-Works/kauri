@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -35,10 +36,11 @@ func Dir() (string, error) {
 
 // Open opens the log in dir for appending, first rotating it to kauri.log.1
 // if it has grown past MaxSize, and deleting a rotated log whose last entry is
-// older than RotatedMaxAge. Kauri's runs are short, so checking once per run
-// is enough. Close the returned closer when done.
+// older than RotatedMaxAge. Most of Kauri's runs are short, so checking once
+// per run is enough; a long-running interactive view follows a rotation done
+// by another run. Close the returned closer when done.
 func Open(dir string) (*slog.Logger, io.Closer, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, nil, err
 	}
 	path := filepath.Join(dir, FileName)
@@ -50,12 +52,62 @@ func Open(dir string) (*slog.Logger, io.Closer, error) {
 	if info, err := os.Stat(path + ".1"); err == nil && time.Since(info.ModTime()) > RotatedMaxAge {
 		os.Remove(path + ".1")
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
+	w := &file{path: path}
+	if err := w.open(); err != nil {
 		return nil, nil, err
 	}
-	logger := slog.New(slog.NewTextHandler(f, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	return logger.With("pid", os.Getpid()), f, nil
+	logger := slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	return logger.With("pid", os.Getpid()), w, nil
+}
+
+// file appends to the log at path, reopening it when another process has
+// rotated it away, so that entries keep going to kauri.log.
+type file struct {
+	path string
+	mu   sync.Mutex
+	f    *os.File
+}
+
+func (w *file) open() error {
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	w.f = f
+	return nil
+}
+
+func (w *file) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.f == nil {
+		return 0, os.ErrClosed
+	}
+	if cur, err := os.Stat(w.path); err != nil || !sameFile(w.f, cur) {
+		old := w.f
+		if err := w.open(); err == nil {
+			old.Close()
+		} else {
+			w.f = old // keep writing where we can
+		}
+	}
+	return w.f.Write(p)
+}
+
+func sameFile(f *os.File, info os.FileInfo) bool {
+	mine, err := f.Stat()
+	return err == nil && os.SameFile(mine, info)
+}
+
+func (w *file) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.f == nil {
+		return nil
+	}
+	err := w.f.Close()
+	w.f = nil
+	return err
 }
 
 // Discard is a logger that drops everything.

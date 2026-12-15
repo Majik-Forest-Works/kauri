@@ -4,6 +4,7 @@ package main
 import (
 	"os"
 	"runtime/debug"
+	"strings"
 
 	"github.com/Majik-Forest-Works/kauri/internal/cli"
 )
@@ -16,15 +17,13 @@ func main() {
 }
 
 // resolveVersion prefers the version set at build time, then the module
-// version recorded by `go install …@v1.2.3`.
+// version recorded by `go install …@v1.2.3`, without the "v" either way.
 func resolveVersion() string {
-	if version != "dev" {
-		return version
-	}
-	if info, ok := debug.ReadBuildInfo(); ok {
-		if v := info.Main.Version; v != "" && v != "(devel)" {
-			return v
+	v := version
+	if v == "dev" {
+		if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+			v = info.Main.Version
 		}
 	}
-	return version
+	return strings.TrimPrefix(v, "v")
 }

@@ -44,6 +44,12 @@ func argNames(cmd *cobra.Command) []string {
 	return names
 }
 
+// UsageError is a mistake in how kauri was called. It exits with status 2, so
+// scripts can tell it from status 1, "needs attention".
+type UsageError struct{ msg string }
+
+func (e UsageError) Error() string { return e.msg }
+
 func usageError(cmd *cobra.Command, msg string) error {
-	return fmt.Errorf("%s\nUsage: %s", msg, cmd.UseLine())
+	return UsageError{fmt.Sprintf("%s\nUsage: %s", msg, cmd.UseLine())}
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/Majik-Forest-Works/kauri/internal/agent"
 	"github.com/Majik-Forest-Works/kauri/internal/config"
@@ -445,6 +446,19 @@ func TestTruncateLeft(t *testing.T) {
 		if got := truncateLeft(in, 14); got != want {
 			t.Errorf("truncateLeft(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// Wide characters take two terminal cells; widths are counted in cells.
+func TestWidthsCountCells(t *testing.T) {
+	if got := pad("日本語", 8); got != "日本語  " {
+		t.Errorf("pad = %q", got)
+	}
+	if got := truncate("日本語のブランチ", 7); ansi.StringWidth(got) > 7 || !strings.HasSuffix(got, "…") {
+		t.Errorf("truncate = %q (%d cells)", got, ansi.StringWidth(got))
+	}
+	if got := truncateLeft("host/チーム/アプリ", 9); ansi.StringWidth(got) > 9 || !strings.HasPrefix(got, "…") {
+		t.Errorf("truncateLeft = %q (%d cells)", got, ansi.StringWidth(got))
 	}
 }
 

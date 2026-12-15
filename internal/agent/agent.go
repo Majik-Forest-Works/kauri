@@ -69,7 +69,7 @@ func (m *Manager) Install(ctx context.Context, spec Spec) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(spec.LogFile), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(spec.LogFile), 0o700); err != nil {
 		return err
 	}
 	if err := m.unload(ctx); err != nil {

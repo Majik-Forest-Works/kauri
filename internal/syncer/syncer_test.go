@@ -2,6 +2,8 @@ package syncer
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -137,7 +139,7 @@ func TestCloneAndUpdate(t *testing.T) {
 	if got := f.git(f.mirror(), "symbolic-ref", "HEAD"); got != "refs/heads/main" {
 		t.Errorf("mirror HEAD = %s", got)
 	}
-	if leftovers, _ := filepath.Glob(f.mirror() + tmpMarker + "*"); len(leftovers) > 0 {
+	if leftovers := tmpClones(f); len(leftovers) > 0 {
 		t.Errorf("temporary clone left behind: %v", leftovers)
 	}
 
@@ -294,10 +296,86 @@ func TestFailedCloneLeavesNothing(t *testing.T) {
 	if res.Err == nil {
 		t.Fatal("clone of a missing origin succeeded")
 	}
-	parent := filepath.Dir(f.s.MirrorPath(r))
-	entries, _ := os.ReadDir(parent)
-	if len(entries) != 0 {
-		t.Errorf("left behind after failed clone: %v", entries)
+	// Not even the host directory is created.
+	if _, err := os.Stat(filepath.Join(f.s.Root, r.Host)); !os.IsNotExist(err) {
+		t.Errorf("%s exists after a failed clone", r.Host)
+	}
+	if leftovers := tmpClones(f); len(leftovers) > 0 {
+		t.Errorf("temporary clone left behind: %v", leftovers)
+	}
+}
+
+// An interrupted clone's leftovers are cleaned up by the next clone.
+func TestCloneCleansUpInterruptedClone(t *testing.T) {
+	f := newFixture(t)
+	stale := filepath.Join(f.s.Root, TmpDir, tmpID(f.repo)+"-12345")
+	os.MkdirAll(filepath.Join(stale, "mirror.git"), 0o755)
+	other := filepath.Join(f.s.Root, TmpDir, "0123456789abcdef-1")
+	os.MkdirAll(other, 0o755)
+
+	f.mustSync()
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Error("leftover of an interrupted clone was not removed")
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Error("another repository's clone in progress was removed")
+	}
+}
+
+// tmpClones lists clones in progress or left behind (lock files aside).
+func tmpClones(f *fixture) []string {
+	entries, _ := os.ReadDir(filepath.Join(f.s.Root, TmpDir))
+	var dirs []string
+	for _, e := range entries {
+		if e.IsDir() {
+			dirs = append(dirs, e.Name())
+		}
+	}
+	return dirs
+}
+
+// An origin whose branches and tags have all gone keeps the mirror, unless
+// the sync allows it.
+func TestEmptiedOriginKeepsMirror(t *testing.T) {
+	f := newFixture(t)
+	f.mustSync()
+	before := f.refs()
+
+	f.git(f.origin, "update-ref", "-d", "refs/heads/main")
+	f.git(f.origin, "update-ref", "-d", "refs/tags/v1")
+
+	res := f.sync()
+	if !errors.Is(res.Err, ErrOriginEmpty) || res.Status != state.StatusFailing {
+		t.Fatalf("sync of an emptied origin: status %s, err %v", res.Status, res.Err)
+	}
+	if got := f.refs(); !maps.Equal(got, before) {
+		t.Errorf("refs changed: %v, want %v", got, before)
+	}
+
+	f.s.AllowEmptyOrigin = true
+	f.mustSync()
+	if got := f.refs(); len(got) != 0 {
+		t.Errorf("refs after an allowed empty sync: %v", got)
+	}
+}
+
+// A force-push keeps the previous history reachable through the reflog, so
+// git's garbage collection doesn't remove it.
+func TestForcePushedHistoryIsKept(t *testing.T) {
+	f := newFixture(t)
+	f.mustSync()
+	old := f.git(f.work, "rev-parse", "HEAD")
+
+	f.git(f.work, "commit", "-q", "--amend", "--allow-empty", "-m", "rewritten")
+	f.git(f.work, "push", "-q", "--force", "origin", "main")
+	f.mustSync()
+
+	f.git(f.mirror(), "gc", "-q", "--prune=now")
+	if got := f.git(f.mirror(), "cat-file", "-t", old); got != "commit" {
+		t.Errorf("the overwritten commit is gone after gc: %s", got)
+	}
+	if log := f.git(f.mirror(), "reflog", "show", "--format=%H", "refs/heads/main"); !strings.Contains(log, old) {
+		t.Errorf("reflog of main lacks %s:\n%s", old, log)
 	}
 }
 
@@ -346,6 +424,9 @@ func TestRunRecordsStateAndSkipsDownHosts(t *testing.T) {
 	if st.LastRun == nil || !st.LastRun.Scheduled || st.LastRun.Finished.IsZero() {
 		t.Errorf("last run = %+v", st.LastRun)
 	}
+	if st.LastRun.Offline {
+		t.Error("run with a reachable repo recorded as offline")
+	}
 	if !st.LastScheduled.Equal(st.LastRun.Started) {
 		t.Errorf("last scheduled = %v, want %v", st.LastScheduled, st.LastRun.Started)
 	}
@@ -366,6 +447,16 @@ func TestRunRecordsStateAndSkipsDownHosts(t *testing.T) {
 	st, _ = state.Load(f.s.StatePath)
 	if st.Repos[gone.Key()].ConsecutiveFailures != 2 {
 		t.Errorf("failures = %d, want 2", st.Repos[gone.Key()].ConsecutiveFailures)
+	}
+}
+
+func TestRunRecordsOffline(t *testing.T) {
+	f := newFixture(t)
+	down, _ := repo.Parse("git@kauri-test.invalid:acme/one.git")
+	f.s.Run(context.Background(), []repo.Repo{down}, RunOptions{Scheduled: true})
+	st, _ := state.Load(f.s.StatePath)
+	if st.LastRun == nil || !st.LastRun.Offline {
+		t.Errorf("last run = %+v, want offline", st.LastRun)
 	}
 }
 

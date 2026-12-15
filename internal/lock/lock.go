@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 )
 
 // ErrHeld is returned by TryAcquire when another holder has the lock.
@@ -21,10 +22,10 @@ type Lock struct {
 }
 
 func open(path string) (*os.File, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 }
 
 // Acquire blocks until the lock at path is held.
@@ -47,12 +48,21 @@ func Acquire(path string) (*Lock, error) {
 }
 
 // TryAcquire takes the lock at path if it is free, and returns ErrHeld if not.
+// IsHeld checks hold the lock for microseconds, so a lock that is busy is
+// retried a few times before it counts as held.
 func TryAcquire(path string) (*Lock, error) {
 	f, err := open(path)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	for attempt := 0; ; attempt++ {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if !errors.Is(err, syscall.EWOULDBLOCK) || attempt == 4 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err != nil {
 		f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			return nil, ErrHeld
@@ -75,12 +85,18 @@ func (l *Lock) Release() error {
 	return err
 }
 
-// IsHeld reports whether some holder, in this or another process, has the lock.
+// IsHeld reports whether some holder, in this or another process, has the
+// lock. It checks with a shared lock, so checks never block each other.
 func IsHeld(path string) bool {
-	l, err := TryAcquire(path)
+	f, err := os.Open(path)
 	if err != nil {
-		return errors.Is(err, ErrHeld)
+		return false // no lock file: never locked
 	}
-	l.Release()
+	defer f.Close()
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+	if err != nil {
+		return errors.Is(err, syscall.EWOULDBLOCK)
+	}
+	syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 	return false
 }

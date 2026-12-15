@@ -77,3 +77,26 @@ func TestDir(t *testing.T) {
 		t.Errorf("Dir = %s", d)
 	}
 }
+
+// A long-running process keeps logging to kauri.log after another process
+// has rotated it.
+func TestFollowsRotationByAnotherProcess(t *testing.T) {
+	dir := t.TempDir()
+	logger, closer, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
+	logger.Info("before")
+	path := filepath.Join(dir, FileName)
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	logger.Info("after")
+
+	cur, _ := os.ReadFile(path)
+	old, _ := os.ReadFile(path + ".1")
+	if !strings.Contains(string(cur), "msg=after") || strings.Contains(string(old), "msg=after") {
+		t.Errorf("kauri.log = %q, kauri.log.1 = %q", cur, old)
+	}
+}

@@ -12,9 +12,20 @@ import (
 
 // WriteAtomic writes data to path via a temporary file in the same directory
 // and a rename, so readers see either the old or the new file, never a mix.
+//
+// If path is a symlink, as with config kept in a dotfiles repository, the file
+// it points to is replaced and the link is kept. An existing file keeps its
+// permissions; a new one gets perm. A missing directory is created private
+// to the user.
 func WriteAtomic(path string, data []byte, perm fs.FileMode) error {
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target
+	}
+	if info, err := os.Stat(path); err == nil {
+		perm = info.Mode().Perm()
+	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
