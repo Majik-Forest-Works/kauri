@@ -67,7 +67,7 @@ func (s *Service) AgentSpec(e *Env) (agent.Spec, error) {
 	return agent.Spec{
 		Program: program,
 		Args:    []string{"sync", "--scheduled"},
-		Every:   time.Duration(e.Config.Interval),
+		Every:   agent.CheckEvery,
 		Env: map[string]string{
 			"PATH":             agent.SearchPath(),
 			"KAURI_CONFIG_DIR": s.ConfigDir,
@@ -152,9 +152,8 @@ func (s *Service) agentProblems(e *Env, st agent.Status) []string {
 		problems = append(problems, "The plist exists but launchd has not loaded it. Run `kauri agent install` to load it.")
 	}
 
-	if want := time.Duration(e.Config.Interval); st.Plist.Every != want {
-		problems = append(problems, fmt.Sprintf("The job runs every %s but the config says %s. Run `kauri agent install` to update it.",
-			config.FormatDuration(st.Plist.Every), config.FormatDuration(want)))
+	if st.Plist.Every != agent.CheckEvery {
+		problems = append(problems, "The job was installed by an older version of Kauri. Run `kauri agent install` to update it.")
 	}
 	if st.Plist.Program != "" {
 		if _, err := os.Stat(st.Plist.Program); errors.Is(err, fs.ErrNotExist) {
@@ -169,8 +168,26 @@ func (s *Service) agentProblems(e *Env, st agent.Status) []string {
 	return problems
 }
 
-// NextScheduled estimates when launchd will next run the job: an interval
-// after the last scheduled run. It returns false when that is unknown.
+// ScheduledDue reports whether a run started by launchd should sync now: when
+// there has been no scheduled sync yet, or the last one started at least an
+// interval ago. Half a check period of tolerance keeps an hourly sync hourly
+// when a check lands just before the hour is up. A last run in the future
+// (the clock was set back) counts as due.
+func (s *Service) ScheduledDue(e *Env) bool {
+	if err := s.Init(); err != nil {
+		return true
+	}
+	st, err := state.Load(s.StatePath())
+	if err != nil || st.LastScheduled.IsZero() {
+		return true
+	}
+	elapsed := s.Now().Sub(st.LastScheduled)
+	return elapsed < 0 || elapsed >= time.Duration(e.Config.Interval)-agent.CheckEvery/2
+}
+
+// NextScheduled estimates when the next scheduled sync will run: an interval
+// after the last one, give or take a check period. It returns false when that
+// is unknown.
 func NextScheduled(rep Report, e *Env, agentLoaded bool) (time.Time, bool) {
 	if !agentLoaded || rep.LastScheduled.IsZero() {
 		return time.Time{}, false

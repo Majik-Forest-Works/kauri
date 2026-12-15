@@ -315,13 +315,10 @@ type SetResult struct {
 	// are not moved.
 	RootMoved        bool
 	OldRoot, NewRoot string
-
-	// AgentUpdated is set when the launchd job was rewritten for the change.
-	AgentUpdated bool
-	AgentEvery   time.Duration
 }
 
-// Set changes a setting. Changing the interval updates an installed launchd job.
+// Set changes a setting. The launchd job reads the interval from the config
+// each time it runs, so it needs no update.
 func (s *Service) Set(ctx context.Context, key, value string) (SetResult, error) {
 	before, err := s.Load()
 	if err != nil {
@@ -341,23 +338,6 @@ func (s *Service) Set(ctx context.Context, key, value string) (SetResult, error)
 	if key == "root" && after.Root != before.Root {
 		if entries, err := os.ReadDir(before.Root); err == nil && len(entries) > 0 {
 			res.RootMoved = true
-		}
-	}
-	if key == "interval" {
-		m, err := s.agentManager()
-		if err != nil {
-			return res, err
-		}
-		st, err := m.Status(ctx)
-		if err != nil {
-			return res, err
-		}
-		if st.Installed {
-			spec, err := s.InstallAgent(ctx, after)
-			if err != nil {
-				return res, fmt.Errorf("the setting was saved, but the launchd job could not be updated: %w", err)
-			}
-			res.AgentUpdated, res.AgentEvery = true, spec.Every
 		}
 	}
 	return res, nil

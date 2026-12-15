@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -19,16 +20,17 @@ func (a *App) agentCommand() *cobra.Command {
 		Use:   "agent",
 		Short: "Manage the launchd job that syncs on a schedule",
 		Long: "Manage the launchd job that runs `kauri sync` on a schedule.\n\n" +
-			"The job runs every `interval` (see `kauri config`), once at login, and once\n" +
-			"right after it is installed.",
-		Args: cobra.NoArgs,
+			"The job syncs every `interval` (see `kauri config`). It checks every 5 minutes,\n" +
+			"at login and right after it is installed whether a sync is due, so a sync\n" +
+			"missed while the Mac was asleep runs soon after it wakes.",
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error { return cmd.Help() },
 	}
 
 	install := &cobra.Command{
 		Use:   "install",
 		Short: "Install (or update) the launchd job and start it",
-		Args:  cobra.NoArgs,
+		Args:  noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := a.load()
 			if err != nil {
@@ -39,8 +41,10 @@ func (a *App) agentCommand() *cobra.Command {
 				return err
 			}
 			a.printf("Installed the launchd job %s.\n", agent.Label)
-			a.printf("It runs %s sync every %s and at login, and is starting a sync now.\n",
-				spec.Program, config.FormatDuration(spec.Every))
+			a.printf("It syncs every %s and at login, using %s.\n",
+				config.FormatDuration(time.Duration(e.Config.Interval)), spec.Program)
+			a.printf("It checks every %s whether a sync is due, so a sync missed during sleep runs soon after waking.\n",
+				config.FormatDuration(spec.Every))
 			if len(e.Repos) == 0 {
 				a.printf("There are no repositories yet. Add one with: kauri add <git-url>\n")
 			}
@@ -53,7 +57,7 @@ func (a *App) agentCommand() *cobra.Command {
 		Use:   "uninstall",
 		Short: "Stop and remove the launchd job",
 		Long:  "Stop and remove the launchd job. Mirrors, settings and logs are kept.",
-		Args:  cobra.NoArgs,
+		Args:  noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			removed, err := a.svc.UninstallAgent(cmd.Context())
 			if err != nil {
@@ -73,7 +77,7 @@ func (a *App) agentCommand() *cobra.Command {
 		Short: "Show whether the launchd job is installed and running",
 		Long: "Show whether the launchd job is installed and running.\n\n" +
 			"Exits with status 1 if the job is not loaded or needs reinstalling.",
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := a.load()
 			if err != nil {
@@ -83,7 +87,7 @@ func (a *App) agentCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			a.printAgentStatus(st)
+			a.printAgentStatus(st, e)
 			if !st.Healthy() {
 				return ExitError{Code: 1}
 			}
@@ -95,7 +99,7 @@ func (a *App) agentCommand() *cobra.Command {
 	return cmd
 }
 
-func (a *App) printAgentStatus(st core.AgentState) {
+func (a *App) printAgentStatus(st core.AgentState, e *core.Env) {
 	yesNo := func(b bool) string {
 		if b {
 			return "yes"
@@ -113,7 +117,8 @@ func (a *App) printAgentStatus(st core.AgentState) {
 	fmt.Fprintf(w, "Installed:\t%s\n", yesNo(st.Installed))
 	fmt.Fprintf(w, "Loaded:\t%s\n", loaded)
 	if st.Installed && st.PlistErr == nil {
-		fmt.Fprintf(w, "Runs every:\t%s, and at login\n", config.FormatDuration(st.Plist.Every))
+		fmt.Fprintf(w, "Syncs every:\t%s, and at login (checks every %s)\n",
+			config.FormatDuration(time.Duration(e.Config.Interval)), config.FormatDuration(st.Plist.Every))
 		fmt.Fprintf(w, "Program:\t%s\n", st.Plist.Program)
 	}
 	if st.Loaded {

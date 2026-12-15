@@ -23,7 +23,7 @@ func (a *App) statusCommand() *cobra.Command {
 			"Exits with status 0 when every repository is healthy and 1 when any is failing,\n" +
 			"stale or has never been synced. A repository whose host was unreachable on the\n" +
 			"last sync counts as healthy until it becomes stale.",
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := a.load()
 			if err != nil {

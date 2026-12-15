@@ -21,6 +21,12 @@ import (
 // Label is the launchd job's label.
 const Label = "com.majikforestworks.kauri"
 
+// CheckEvery is how often launchd starts the job. Each run syncs only if a
+// sync is due, so the sync interval can be anything, and a sync missed while
+// the Mac slept happens soon after it wakes. (launchd skips StartInterval
+// firings that fall during sleep rather than catching up.)
+const CheckEvery = 5 * time.Minute
+
 // Launchctl is the part of launchctl that Kauri uses. Tests replace it.
 type Launchctl interface {
 	// Bootstrap loads the job from a plist file.

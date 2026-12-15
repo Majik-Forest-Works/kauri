@@ -535,9 +535,6 @@ func (m *model) submitSetting(value string) (tea.Model, tea.Cmd) {
 			return opDoneMsg{err: err}
 		}
 		msg := fmt.Sprintf("%s = %s", name, res.Value)
-		if res.AgentUpdated {
-			msg += fmt.Sprintf(". The launchd job now runs every %s.", config.FormatDuration(res.AgentEvery))
-		}
 		if res.RootMoved {
 			msg += fmt.Sprintf(". Mirrors in %s were not moved; the next sync clones them again unless you move them.", res.OldRoot)
 		}
@@ -552,12 +549,11 @@ func (m *model) installAgent() tea.Cmd {
 		if err != nil {
 			return opDoneMsg{err: err}
 		}
-		spec, err := svc.InstallAgent(ctx, env)
-		if err != nil {
+		if _, err := svc.InstallAgent(ctx, env); err != nil {
 			return opDoneMsg{err: err}
 		}
-		return opDoneMsg{msg: fmt.Sprintf("Installed the launchd job. It syncs every %s and at login, and is starting a sync now.",
-			config.FormatDuration(spec.Every))}
+		return opDoneMsg{msg: fmt.Sprintf("Installed the launchd job. It syncs every %s and at login.",
+			config.FormatDuration(time.Duration(env.Config.Interval)))}
 	}
 }
 

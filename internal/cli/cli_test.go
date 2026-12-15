@@ -15,6 +15,7 @@ import (
 	"github.com/Majik-Forest-Works/kauri/internal/agent"
 	"github.com/Majik-Forest-Works/kauri/internal/core"
 	"github.com/Majik-Forest-Works/kauri/internal/lock"
+	"github.com/Majik-Forest-Works/kauri/internal/state"
 )
 
 type harness struct {
@@ -269,7 +270,7 @@ func TestAgentLifecycle(t *testing.T) {
 	}
 
 	out := h.mustRun("agent", "install")
-	if !strings.Contains(out, "every 1h") || !strings.Contains(out, "no repositories yet") {
+	if !strings.Contains(out, "syncs every 1h") || !strings.Contains(out, "checks every 5m") || !strings.Contains(out, "no repositories yet") {
 		t.Errorf("install output: %s", out)
 	}
 	if !h.launchd.loaded[agent.Label] {
@@ -287,7 +288,7 @@ func TestAgentLifecycle(t *testing.T) {
 		return inst
 	}
 	inst := plist()
-	if inst.Program != h.program || strings.Join(inst.Args, " ") != "sync --scheduled" ||
+	if inst.Program != h.program || strings.Join(inst.Args, " ") != "sync --scheduled" || inst.Every != agent.CheckEvery ||
 		inst.Env["KAURI_CONFIG_DIR"] != h.confDir || inst.Env["KAURI_LOG_DIR"] != h.logDir || !strings.Contains(inst.Env["PATH"], "/usr/bin") {
 		t.Errorf("plist = %+v", inst)
 	}
@@ -296,22 +297,21 @@ func TestAgentLifecycle(t *testing.T) {
 		t.Errorf("status after install: %s", out)
 	}
 
-	// Changing the interval rewrites and reloads the job.
-	out = h.mustRun("config", "set", "interval", "30m")
-	if !strings.Contains(out, "Updated the launchd job to run every 30m") {
-		t.Errorf("config set interval: %s", out)
+	// The job reads the interval from the config, so changing it needs no
+	// reinstall and leaves the job healthy.
+	h.mustRun("config", "set", "interval", "30m")
+	if plist().Every != agent.CheckEvery {
+		t.Errorf("check period in plist = %v", plist().Every)
 	}
-	if plist().Every != 30*time.Minute {
-		t.Errorf("interval in plist = %v", plist().Every)
+	if code, out := h.run("", "agent", "status"); code != 0 || !strings.Contains(out, "30m, and at login") {
+		t.Errorf("status after changing the interval: exit %d: %s", code, out)
 	}
 
-	// A job that disagrees with the config is reported.
-	h.mustRun("agent", "install")
-	cfg := filepath.Join(h.confDir, "config.toml")
-	data, _ := os.ReadFile(cfg)
-	os.WriteFile(cfg, []byte(strings.Replace(string(data), `interval = "30m"`, `interval = "2h"`, 1)), 0o644)
-	if code, out := h.run("", "agent", "status"); code != 1 || !strings.Contains(out, "config says 2h") {
-		t.Errorf("status with stale interval: exit %d: %s", code, out)
+	// A job installed by an older Kauri, which fired every interval, is reported.
+	data, _ := os.ReadFile(h.agent.PlistPath)
+	os.WriteFile(h.agent.PlistPath, []byte(strings.Replace(string(data), "<integer>300</integer>", "<integer>3600</integer>", 1)), 0o644)
+	if code, out := h.run("", "agent", "status"); code != 1 || !strings.Contains(out, "older version of Kauri") {
+		t.Errorf("status with an old job: exit %d: %s", code, out)
 	}
 
 	// A job pointing at a binary that is gone is reported.
@@ -369,5 +369,67 @@ func TestLogging(t *testing.T) {
 		if !strings.Contains(string(data), want) {
 			t.Errorf("log lacks %q:\n%s", want, data)
 		}
+	}
+}
+
+func TestArgumentErrors(t *testing.T) {
+	h := newHarness(t)
+	tests := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"remove"}, "missing <repo>\nUsage: kauri remove <repo>"},
+		{[]string{"add", "a", "b"}, `unexpected argument "b"` + "\nUsage: kauri add <git-url>"},
+		{[]string{"config", "set", "interval"}, "missing <value>\nUsage: kauri config set <setting> <value>"},
+		{[]string{"status", "--bogus"}, "unknown flag: --bogus\nUsage: kauri status"},
+		{[]string{"list", "extra"}, `unexpected argument "extra"`},
+	}
+	for _, tt := range tests {
+		code, out := h.run("", tt.args...)
+		if code != 1 || !strings.Contains(out, tt.want) {
+			t.Errorf("kauri %v: exit %d:\n%s\nwant %q", tt.args, code, out, tt.want)
+		}
+	}
+}
+
+func TestScheduledSyncOnlyWhenDue(t *testing.T) {
+	h := newHarness(t)
+	url, _ := h.origin("shop")
+	h.mustRun("config", "set", "root", h.root)
+	h.mustRun("add", url)
+	statePath := filepath.Join(h.confDir, "state.json")
+	lastRun := func() *state.Run {
+		st, err := state.Load(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.LastRun
+	}
+
+	// No scheduled sync yet: due.
+	h.mustRun("sync", "--scheduled")
+	first := lastRun()
+	if first == nil || !first.Scheduled {
+		t.Fatalf("first scheduled run did not sync: %+v", first)
+	}
+
+	// Straight after it: not due, nothing runs.
+	h.mustRun("sync", "--scheduled")
+	if got := lastRun(); !got.Started.Equal(first.Started) {
+		t.Error("a scheduled run synced although the last one was moments ago")
+	}
+
+	// A manual sync doesn't count towards the schedule.
+	h.mustRun("sync")
+	h.mustRun("sync", "--scheduled")
+	if got := lastRun(); got.Scheduled {
+		t.Error("a manual sync was followed by an undue scheduled one")
+	}
+
+	// An interval (less the tolerance) later: due again.
+	state.Update(statePath, func(s *state.State) { s.LastScheduled = time.Now().Add(-58 * time.Minute) })
+	h.mustRun("sync", "--scheduled")
+	if got := lastRun(); !got.Scheduled || !got.Started.After(first.Started) {
+		t.Errorf("scheduled run did not sync when due: %+v", got)
 	}
 }

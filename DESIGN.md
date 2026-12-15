@@ -72,7 +72,7 @@ exit behaviour (see [Locking](#locking)).
 
 ```toml
 root        = "~/kauri"   # where mirrors live
-interval    = "1h"        # schedule for the launchd job; minimum 5m
+interval    = "1h"        # how often the scheduled sync runs; minimum 5m
 concurrency = 4           # repos synced at the same time
 timeout     = "10m"       # per git command
 stale_after = "24h"       # no successful sync for this long => stale
@@ -86,7 +86,8 @@ url = "git@gitlab.client.com:team/sub/app.git"
 
 - Only `url` is stored per repo. The key and path are derived from it.
 - The file is written atomically (temp file + rename). Hand edits are supported.
-- `kauri config set interval` rewrites and reloads the launchd job if it is installed.
+- The launchd job reads `interval` from the config each time it runs, so changing it
+  needs no reinstall.
 - `kauri config set root` does not move existing mirrors. It prints the old location;
   you can move the folder yourself, and any mirror missing from the new root is cloned
   again on the next sync.
@@ -201,9 +202,21 @@ and loads it with `launchctl bootstrap gui/<uid>`.
 - `ProgramArguments`: `<kauri path> sync --scheduled`. The path is the running binary's
   path; when it is inside Homebrew's Cellar, the stable `/opt/homebrew/bin/kauri`
   symlink is used instead so upgrades don't break the job.
-- `StartInterval`: the `interval` setting in seconds. When the Mac wakes from sleep,
-  launchd runs one catch-up sync rather than one per missed interval.
-- `RunAtLoad`: true, so a sync also runs at login and right after install.
+- `StartInterval`: 300, a check every 5 minutes, whatever the `interval` setting.
+  Each `sync --scheduled` run syncs only when it is due: no scheduled sync has run
+  yet, or the last one started at least `interval` ago (less half a check period of
+  tolerance, so an hourly sync stays hourly rather than drifting to 65 minutes). A
+  last scheduled sync in the future, after the clock was set back, counts as due.
+  Runs that find nothing due exit straight away without logging. Manual syncs don't
+  count towards the schedule.
+
+  The checks exist because launchd skips `StartInterval` firings that fall while the
+  Mac is asleep instead of catching up (see `man launchd.plist`). With a 5-minute
+  check, a sync that was due during sleep runs within 5 minutes of waking, and any
+  interval works. `StartCalendarInterval` would catch up on its own but only allows
+  clock-aligned intervals.
+- `RunAtLoad`: true, so a check also runs at login and right after install. The first
+  install always syncs, as nothing has been synced on schedule yet.
 - `EnvironmentVariables`:
   - `PATH`: launchd's default PATH is minimal, so install records the directories of
     the `git` and `ssh` found in your shell's PATH (e.g. Homebrew git).
@@ -219,8 +232,9 @@ temporary `go run` build, whose binary would soon disappear.
 
 `uninstall` runs `launchctl bootout` and removes the plist. `status` reports whether the
 plist exists, whether launchd has it loaded, its runs and last exit code, and problems
-that need a reinstall: an interval that differs from the config, a program that no
-longer exists or differs from the running kauri, or a different config directory.
+that need a reinstall: a job installed by an older Kauri (with a different check
+period), a program that no longer exists or differs from the running kauri, or a
+different config directory.
 It exits 1 when the job is not loaded or has problems.
 
 It is a per-user LaunchAgent, not a system LaunchDaemon, so it runs as you with your SSH

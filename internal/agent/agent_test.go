@@ -19,7 +19,7 @@ func testSpec() Spec {
 		Label:   Label,
 		Program: "/opt/homebrew/bin/kauri",
 		Args:    []string{"sync", "--scheduled"},
-		Every:   time.Hour,
+		Every:   CheckEvery,
 		Env: map[string]string{
 			"PATH":             "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
 			"KAURI_CONFIG_DIR": "/Users/me/.config/kauri",
@@ -159,7 +159,7 @@ func TestInstallStatusUninstall(t *testing.T) {
 	if !st.Installed || !st.Loaded || st.Running || st.Runs != 3 || st.LastExitCode != "0" {
 		t.Errorf("status after install = %+v", st)
 	}
-	if st.Plist.Program != spec.Program || st.Plist.Every != time.Hour {
+	if st.Plist.Program != spec.Program || st.Plist.Every != CheckEvery {
 		t.Errorf("plist read back = %+v", st.Plist)
 	}
 

@@ -244,14 +244,15 @@ func (m *model) scheduleText() string {
 	case len(m.agent.Problems) > 0:
 		return warnStyle.Render("needs attention") + dimStyle.Render(" · kauri agent status")
 	}
-	text := "every " + config.FormatDuration(m.agent.Plist.Every)
-	if m.env != nil {
-		if next, ok := core.NextScheduled(m.report, m.env, m.agent.Loaded); ok {
-			if d := next.Sub(m.now()); d > time.Minute {
-				text += dimStyle.Render(" · next in " + until(d))
-			} else {
-				text += dimStyle.Render(" · next run due")
-			}
+	if m.env == nil {
+		return "-"
+	}
+	text := "every " + config.FormatDuration(time.Duration(m.env.Config.Interval))
+	if next, ok := core.NextScheduled(m.report, m.env, m.agent.Loaded); ok {
+		if d := next.Sub(m.now()); d > time.Minute {
+			text += dimStyle.Render(" · next in " + until(d))
+		} else {
+			text += dimStyle.Render(" · next run due")
 		}
 	}
 	return text

@@ -26,7 +26,7 @@ func (a *App) addCommand() *cobra.Command {
 			"The first clone runs in the foreground, so ssh can ask you to accept an unknown\n" +
 			"host key. The repository is only added once the clone has succeeded.",
 		Example: "  kauri add git@github.com:acme/shop.git\n  kauri add git@gitlab.client.com:team/app.git",
-		Args:    cobra.ExactArgs(1),
+		Args:    exactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			err := a.add(cmd, args[0])
 			if wait {
@@ -84,7 +84,7 @@ func (a *App) removeCommand() *cobra.Command {
 		Long: "Stop syncing a repository. Its mirror stays on disk unless --delete is given.\n\n" +
 			"<repo> is the repository's key or any unique ending of it, e.g. \"shop\" or \"acme/shop\".",
 		Aliases: []string{"rm"},
-		Args:    cobra.ExactArgs(1),
+		Args:    exactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := a.load()
 			if err != nil {
@@ -127,7 +127,7 @@ func (a *App) listCommand() *cobra.Command {
 		Use:     "list",
 		Short:   "List repositories and their mirror paths",
 		Aliases: []string{"ls"},
-		Args:    cobra.NoArgs,
+		Args:    noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := a.load()
 			if err != nil {
@@ -180,6 +180,9 @@ func (a *App) syncCommand() *cobra.Command {
 				return nil
 			}
 
+			if scheduled && !a.svc.ScheduledDue(e) {
+				return nil // launchd checks often; most checks find nothing due
+			}
 			opts := syncer.RunOptions{Scheduled: scheduled}
 			if !scheduled {
 				opts.OnResult = a.printResult
@@ -236,7 +239,7 @@ func (a *App) pathCommand() *cobra.Command {
 		Short: "Print a mirror's path",
 		Long: "Print a mirror's path, for example to add it as a remote:\n\n" +
 			"  git remote add kauri \"$(kauri path shop)\"",
-		Args: cobra.ExactArgs(1),
+		Args: exactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := a.load()
 			if err != nil {
@@ -262,7 +265,7 @@ func (a *App) configCommand() *cobra.Command {
 			"  concurrency  repositories synced at the same time (default 4)\n" +
 			"  timeout      limit for each git command (default 10m)\n" +
 			"  stale_after  a repository without a successful sync for this long is stale (default 24h)",
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return cmd.Help()
 		},
@@ -271,7 +274,7 @@ func (a *App) configCommand() *cobra.Command {
 	get := &cobra.Command{
 		Use:       "get [setting]",
 		Short:     "Show settings",
-		Args:      cobra.MaximumNArgs(1),
+		Args:      maxArgs(1),
 		ValidArgs: config.Keys,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := a.load()
@@ -301,7 +304,7 @@ func (a *App) configCommand() *cobra.Command {
 		Use:       "set <setting> <value>",
 		Short:     "Change a setting",
 		Example:   "  kauri config set interval 30m\n  kauri config set root ~/Mirrors",
-		Args:      cobra.ExactArgs(2),
+		Args:      exactArgs(2),
 		ValidArgs: config.Keys,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			res, err := a.svc.Set(cmd.Context(), args[0], args[1])
@@ -310,9 +313,6 @@ func (a *App) configCommand() *cobra.Command {
 			}
 			if err != nil {
 				return err
-			}
-			if res.AgentUpdated {
-				a.printf("Updated the launchd job to run every %s.\n", config.FormatDuration(res.AgentEvery))
 			}
 			if res.RootMoved {
 				a.printf("Mirrors in %s were not moved. Move them to %s yourself,\n"+
@@ -330,7 +330,7 @@ func (a *App) versionCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "version",
 		Short: "Print Kauri's version",
-		Args:  cobra.NoArgs,
+		Args:  noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			a.printf("kauri %s\n", a.Version)
 			return nil
