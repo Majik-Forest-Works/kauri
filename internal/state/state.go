@@ -50,10 +50,12 @@ type Repo struct {
 
 // State is the contents of state.json.
 type State struct {
-	Version    int              `json:"version"`
-	LastRun    *Run             `json:"last_run,omitempty"`
-	Repos      map[string]*Repo `json:"repos"`
-	InProgress []string         `json:"in_progress,omitempty"`
+	Version int  `json:"version"`
+	LastRun *Run `json:"last_run,omitempty"`
+	// LastScheduled is when the last run started by launchd began.
+	LastScheduled time.Time        `json:"last_scheduled,omitzero"`
+	Repos         map[string]*Repo `json:"repos"`
+	InProgress    []string         `json:"in_progress,omitempty"`
 }
 
 func empty() *State {
@@ -148,6 +150,18 @@ type View struct {
 	Stale   bool   `json:"stale"`
 	Syncing bool   `json:"syncing"`
 	Repo
+}
+
+// Text is the status in a word or two, e.g. "ok", "syncing" or "failing, stale".
+func (v View) Text() string {
+	if v.Syncing {
+		return "syncing"
+	}
+	s := string(v.Status)
+	if v.Stale {
+		s += ", stale"
+	}
+	return s
 }
 
 // Healthy reports whether the repository needs no attention: its last sync

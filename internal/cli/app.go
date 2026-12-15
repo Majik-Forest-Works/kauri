@@ -1,4 +1,4 @@
-// Package cli implements Kauri's command-line interface.
+// Package cli implements Kauri's command-line interface over package core.
 package cli
 
 import (
@@ -7,10 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -19,20 +17,17 @@ import (
 	"golang.org/x/term"
 
 	"github.com/Majik-Forest-Works/kauri/internal/agent"
-	"github.com/Majik-Forest-Works/kauri/internal/config"
-	"github.com/Majik-Forest-Works/kauri/internal/gitx"
-	"github.com/Majik-Forest-Works/kauri/internal/logging"
-	"github.com/Majik-Forest-Works/kauri/internal/repo"
-	"github.com/Majik-Forest-Works/kauri/internal/state"
-	"github.com/Majik-Forest-Works/kauri/internal/syncer"
+	"github.com/Majik-Forest-Works/kauri/internal/core"
+	"github.com/Majik-Forest-Works/kauri/internal/tui"
 )
 
 // SyncLockName is the lock file held for the whole of a sync run.
-const SyncLockName = "kauri.lock"
+const SyncLockName = core.SyncLockName
 
 // App holds what the commands share. Fields left empty get sensible defaults.
 type App struct {
 	ConfigDir string
+	LogDir    string
 	Stdin     io.Reader
 	Stdout    io.Writer
 	Stderr    io.Writer
@@ -40,15 +35,14 @@ type App struct {
 	Version   string
 	// Interactive says whether a person is at the terminal. Nil means: check stdin.
 	Interactive func() bool
-	// LogDir is where kauri.log goes. Empty means logging.Dir().
-	LogDir string
 	// Agent manages the launchd job. Nil means the real launchd.
 	Agent *agent.Manager
 	// Program returns the path the launchd job should run. Nil means agent.ResolveProgram.
 	Program func() (string, error)
+	// RunTUI starts the TUI. Nil means tui.Run.
+	RunTUI func(ctx context.Context, svc *core.Service) error
 
-	logger    *slog.Logger
-	logCloser io.Closer
+	svc *core.Service
 }
 
 // ExitError ends the program with Code without printing anything more.
@@ -68,7 +62,7 @@ func Main(version string) int {
 // Execute runs the CLI with args and returns the exit code.
 func (a *App) Execute(ctx context.Context, args []string) int {
 	a.defaults()
-	defer a.closeLog()
+	defer a.svc.Close()
 	cmd := a.rootCommand()
 	cmd.SetArgs(args)
 	err := cmd.ExecuteContext(ctx)
@@ -79,59 +73,27 @@ func (a *App) Execute(ctx context.Context, args []string) int {
 	if errors.As(err, &exit) {
 		return exit.Code
 	}
-	if a.logger != nil {
-		a.logger.Error("command failed", "args", strings.Join(args, " "), "error", err)
+	if changesSomething(args) && a.svc.Init() == nil {
+		a.svc.Log().Error("command failed", "args", strings.Join(args, " "), "error", err)
 	}
 	fmt.Fprintf(a.Stderr, "kauri: %v\n", err)
 	return 1
 }
 
-// log returns the logger for kauri.log, opening it on first use. Only commands
-// that change something log, so `kauri status` never creates a log file. If the
-// log cannot be opened, messages are dropped rather than failing the command.
-func (a *App) log() *slog.Logger {
-	if a.logger != nil {
-		return a.logger
-	}
-	a.logger = logging.Discard()
-	if dir, err := a.logDir(); err == nil {
-		if l, c, err := logging.Open(dir); err == nil {
-			a.logger, a.logCloser = l, c
+// changesSomething reports whether the command can change something, and so
+// logs. Read-only commands never create the log file.
+func changesSomething(args []string) bool {
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			continue
 		}
+		switch a {
+		case "add", "remove", "rm", "sync", "agent", "config":
+			return true
+		}
+		return false
 	}
-	return a.logger
-}
-
-func (a *App) closeLog() {
-	if a.logCloser != nil {
-		a.logCloser.Close()
-		a.logCloser = nil
-	}
-	a.logger = nil
-}
-
-func (a *App) logDir() (string, error) {
-	if a.LogDir != "" {
-		return a.LogDir, nil
-	}
-	dir, err := logging.Dir()
-	if err != nil {
-		return "", err
-	}
-	a.LogDir = dir
-	return dir, nil
-}
-
-func (a *App) agentManager() (*agent.Manager, error) {
-	if a.Agent != nil {
-		return a.Agent, nil
-	}
-	m, err := agent.NewManager()
-	if err != nil {
-		return nil, err
-	}
-	a.Agent = m
-	return m, nil
+	return false
 }
 
 func (a *App) defaults() {
@@ -153,75 +115,24 @@ func (a *App) defaults() {
 	if a.Interactive == nil {
 		a.Interactive = func() bool { return isTerminal(os.Stdin) }
 	}
-	if a.Program == nil {
-		a.Program = agent.ResolveProgram
+	if a.RunTUI == nil {
+		a.RunTUI = func(ctx context.Context, svc *core.Service) error {
+			return tui.Run(ctx, svc, a.Version)
+		}
+	}
+	a.svc = &core.Service{
+		ConfigDir: a.ConfigDir,
+		LogDir:    a.LogDir,
+		Agent:     a.Agent,
+		Program:   a.Program,
+		Now:       a.Now,
 	}
 }
 
 func isTerminal(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
 
-func (a *App) configDir() (string, error) {
-	if a.ConfigDir != "" {
-		return a.ConfigDir, nil
-	}
-	dir, err := config.Dir()
-	if err != nil {
-		return "", err
-	}
-	a.ConfigDir = dir
-	return dir, nil
-}
-
-func (a *App) path(name string) string {
-	dir, err := a.configDir()
-	if err != nil {
-		// config.Dir only fails without a home directory; fall back to the
-		// working directory rather than crashing.
-		dir = "."
-	}
-	return filepath.Join(dir, name)
-}
-
-func (a *App) configPath() string   { return a.path(config.FileName) }
-func (a *App) statePath() string    { return a.path(state.FileName) }
-func (a *App) syncLockPath() string { return a.path(SyncLockName) }
-
-// env is everything a command needs about the current configuration.
-type env struct {
-	cfg   *config.Config
-	root  string
-	repos []repo.Repo
-}
-
-func (a *App) load() (*env, error) {
-	if _, err := a.configDir(); err != nil {
-		return nil, err
-	}
-	cfg, err := config.Load(a.configPath())
-	if err != nil {
-		return nil, err
-	}
-	root, err := cfg.RootPath()
-	if err != nil {
-		return nil, err
-	}
-	repos, err := cfg.Repos()
-	if err != nil {
-		return nil, err
-	}
-	return &env{cfg: cfg, root: root, repos: repos}, nil
-}
-
-func (a *App) syncer(e *env) *syncer.Syncer {
-	return &syncer.Syncer{
-		Git:         &gitx.Runner{Timeout: time.Duration(e.cfg.Timeout)},
-		Root:        e.root,
-		Concurrency: e.cfg.Concurrency,
-		StatePath:   a.statePath(),
-		Log:         a.log(),
-		Now:         a.Now,
-	}
-}
+// load reads the configuration.
+func (a *App) load() (*core.Env, error) { return a.svc.Load() }
 
 // confirm asks a yes/no question, defaulting to no.
 func (a *App) confirm(question string) bool {
@@ -238,13 +149,20 @@ func (a *App) rootCommand() *cobra.Command {
 		Use:   "kauri",
 		Short: "Keep local mirrors of your git repositories up to date",
 		Long: "Kauri keeps an up-to-date local copy of the git repositories you care about,\n" +
-			"so you can still pull from them when GitHub or GitLab is down.",
+			"so you can still pull from them when GitHub or GitLab is down.\n\n" +
+			"Run kauri without a command in a terminal to open the interactive view.",
 		Version:       a.Version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return cmd.Help()
+			if !isTerminal(os.Stdin) || !isTerminal(os.Stdout) {
+				return cmd.Help()
+			}
+			if err := a.svc.Init(); err != nil {
+				return err
+			}
+			return a.RunTUI(cmd.Context(), a.svc)
 		},
 	}
 	root.SetIn(a.Stdin)

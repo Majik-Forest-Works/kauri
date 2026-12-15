@@ -36,3 +36,17 @@ func Duration(d time.Duration) string {
 		return d.Round(time.Second).String()
 	}
 }
+
+// Bytes formats a size in decimal units, as Finder does: "980 B", "412.3 MB", "1.2 GB".
+func Bytes(n int64) string {
+	const unit = 1000
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "kMGTPE"[exp])
+}

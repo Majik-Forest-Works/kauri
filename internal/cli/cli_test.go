@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Majik-Forest-Works/kauri/internal/agent"
+	"github.com/Majik-Forest-Works/kauri/internal/core"
 	"github.com/Majik-Forest-Works/kauri/internal/lock"
 )
 
@@ -170,7 +171,7 @@ func TestWorkflow(t *testing.T) {
 	if code != 1 {
 		t.Errorf("status exit = %d", code)
 	}
-	var report statusReport
+	var report core.Report
 	if err := json.Unmarshal([]byte(out), &report); err != nil {
 		t.Fatalf("status --json: %v\n%s", err, out)
 	}
@@ -242,7 +243,7 @@ func TestSyncWhileLocked(t *testing.T) {
 	if code, out := h.run("", "sync", "--scheduled"); code != 0 || out != "" {
 		t.Errorf("scheduled sync while locked: exit %d: %q", code, out)
 	}
-	if code, out := h.run("", "remove", "shop", "--delete", "--yes"); code == 0 || !strings.Contains(out, "sync is running") {
+	if code, out := h.run("", "remove", "shop", "--delete", "--yes"); code == 0 || !strings.Contains(out, "sync is already running") {
 		t.Errorf("delete while locked: exit %d: %s", code, out)
 	}
 }
@@ -347,11 +348,13 @@ func TestConfigSetIntervalWithoutAgent(t *testing.T) {
 func TestLogging(t *testing.T) {
 	h := newHarness(t)
 	url, _ := h.origin("shop")
-	h.mustRun("config", "set", "root", h.root)
 	h.mustRun("status")
+	h.mustRun("list")
+	h.mustRun("config", "get")
 	if _, err := os.Stat(h.logDir); !os.IsNotExist(err) {
 		t.Error("a read-only command created the log")
 	}
+	h.mustRun("config", "set", "root", h.root)
 
 	h.mustRun("add", url)
 	h.mustRun("sync")
@@ -362,7 +365,7 @@ func TestLogging(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"repo added", "sync started", "repo synced", "sync finished", "repo removed"} {
+	for _, want := range []string{"setting changed", "repo added", "sync started", "repo synced", "sync finished", "repo removed"} {
 		if !strings.Contains(string(data), want) {
 			t.Errorf("log lacks %q:\n%s", want, data)
 		}

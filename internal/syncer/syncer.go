@@ -325,6 +325,9 @@ func (s *Syncer) Run(ctx context.Context, repos []repo.Repo, opts RunOptions) []
 	workers := min(max(s.Concurrency, 1), max(len(repos), 1))
 	s.recordRun(func(st *state.State) {
 		st.LastRun = &state.Run{Started: s.now(), Scheduled: opts.Scheduled}
+		if opts.Scheduled {
+			st.LastScheduled = st.LastRun.Started
+		}
 	})
 	s.log().Info("sync started", "repos", len(repos), "scheduled", opts.Scheduled)
 

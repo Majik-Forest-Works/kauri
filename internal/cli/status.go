@@ -9,24 +9,10 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Majik-Forest-Works/kauri/internal/core"
 	"github.com/Majik-Forest-Works/kauri/internal/humanize"
-	"github.com/Majik-Forest-Works/kauri/internal/lock"
 	"github.com/Majik-Forest-Works/kauri/internal/state"
 )
-
-// statusReport is the output of `kauri status --json`.
-type statusReport struct {
-	SyncRunning bool         `json:"sync_running"`
-	LastRun     *state.Run   `json:"last_run,omitempty"`
-	Healthy     bool         `json:"healthy"`
-	Repos       []statusRepo `json:"repos"`
-}
-
-type statusRepo struct {
-	state.View
-	Path    string `json:"path"`
-	Healthy bool   `json:"healthy"`
-}
 
 func (a *App) statusCommand() *cobra.Command {
 	var asJSON bool
@@ -43,24 +29,10 @@ func (a *App) statusCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			st, err := state.Load(a.statePath())
+			report, err := a.svc.Status(e)
 			if err != nil {
 				return err
 			}
-			now := a.Now()
-			report := statusReport{
-				SyncRunning: lock.IsHeld(a.syncLockPath()),
-				LastRun:     st.LastRun,
-				Healthy:     true,
-				Repos:       []statusRepo{},
-			}
-			for _, r := range e.repos {
-				v := st.Derive(r.Key(), now, time.Duration(e.cfg.StaleAfter), report.SyncRunning)
-				sr := statusRepo{View: v, Path: r.MirrorPath(e.root), Healthy: v.Healthy()}
-				report.Healthy = report.Healthy && sr.Healthy
-				report.Repos = append(report.Repos, sr)
-			}
-
 			if asJSON {
 				enc := json.NewEncoder(a.Stdout)
 				enc.SetIndent("", "  ")
@@ -68,7 +40,7 @@ func (a *App) statusCommand() *cobra.Command {
 					return err
 				}
 			} else {
-				a.printStatus(report, now)
+				a.printStatus(report, a.Now())
 			}
 			if !report.Healthy {
 				return ExitError{Code: 1}
@@ -80,7 +52,7 @@ func (a *App) statusCommand() *cobra.Command {
 	return cmd
 }
 
-func (a *App) printStatus(rep statusReport, now time.Time) {
+func (a *App) printStatus(rep core.Report, now time.Time) {
 	if len(rep.Repos) == 0 {
 		a.printf("No repositories yet. Add one with: kauri add <git-url>\n")
 		return
@@ -107,7 +79,7 @@ func (a *App) printStatus(rep statusReport, now time.Time) {
 		if !r.HeadCommitTime.IsZero() {
 			commit = humanize.Ago(r.HeadCommitTime, now)
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", r.Key, statusText(r.View), humanize.Ago(r.LastSuccess, now), branch, commit)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", r.Key, r.View.Text(), humanize.Ago(r.LastSuccess, now), branch, commit)
 	}
 	w.Flush()
 
@@ -120,15 +92,4 @@ func (a *App) printStatus(rep statusReport, now time.Time) {
 	if len(problems) > 0 {
 		a.printf("\nErrors:\n%s\n", strings.Join(problems, "\n"))
 	}
-}
-
-func statusText(v state.View) string {
-	if v.Syncing {
-		return "syncing"
-	}
-	s := string(v.Status)
-	if v.Stale {
-		s += ", stale"
-	}
-	return s
 }

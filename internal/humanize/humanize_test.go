@@ -36,3 +36,18 @@ func TestDuration(t *testing.T) {
 		}
 	}
 }
+
+func TestBytes(t *testing.T) {
+	tests := map[int64]string{
+		0:             "0 B",
+		980:           "980 B",
+		1500:          "1.5 kB",
+		412_300_000:   "412.3 MB",
+		1_234_000_000: "1.2 GB",
+	}
+	for n, want := range tests {
+		if got := Bytes(n); got != want {
+			t.Errorf("Bytes(%d) = %q, want %q", n, got, want)
+		}
+	}
+}

@@ -238,28 +238,50 @@ than 90 days old.
 
 ## TUI
 
-Built with Bubble Tea, Bubbles and Lip Gloss. The TUI is a view over the same core
-packages as the CLI and contains no sync logic of its own.
+Built with Bubble Tea v2, Bubbles and Lip Gloss. The TUI and the CLI are both thin
+layers over `internal/core`, and the TUI contains no sync logic of its own. Colours are
+the terminal's basic ANSI colours, so they follow its light or dark theme.
 
 **Main screen**
 
-- Header: root folder, interval, launchd job installed/loaded, last run and next
-  expected run.
-- One row per repo: key, status (coloured), last successful sync ("12 min ago"),
-  default branch and age of its latest commit.
-- Footer: key bindings.
+- Header: a kauri tree (green crown, brown trunk) top left, with the name, version and
+  a tagline beside it. The tree is left out when the terminal is under 90 columns or
+  24 rows, to leave room for the list.
+- Info block, in a rounded border under the title:
+  - Mirrors: the root folder (shortened from the left when it doesn't fit).
+  - Disk: space used by all configured mirrors (allocated blocks, as `du` counts) and
+    free space on that volume. It is measured when the TUI starts, after syncs, adds
+    and removes, and once a minute, not on every refresh.
+  - Repos: the count, broken down by status.
+  - Schedule: "every 1h · next in 23m", "off", or "needs attention" when
+    `kauri agent status` reports problems. The next run is estimated as the last
+    scheduled run plus the interval.
+  - Last sync: when, and whether it was scheduled or manual, or "syncing now…".
+  - Settings: concurrency, timeout and stale_after.
+  The block has two columns when there is room (the right column gets the width it
+  needs and the path shrinks), otherwise one.
+- One row per repo: key, status (coloured), last successful sync ("12m ago"),
+  default branch and age of its latest commit. Keys too long for the column are
+  shortened from the left (`…/team/app`), keeping the part that tells them apart. When
+  the list doesn't fit, it scrolls with the cursor and says how many rows are hidden.
+- Footer: messages, then the key bar between two horizontal rules. Prompts and text
+  inputs (add, remove, settings) take the key bar's place between the rules. Every
+  screen uses the same framed footer.
+- The details screen also shows the mirror's size on disk.
 
 **Actions**
 
 | Key | Action |
 |---|---|
+| `↑`/`↓` or `j`/`k` | Select a repo |
 | `s` / `S` | Sync the selected repo / all repos |
 | `a` | Add a repo |
-| `d` | Remove the selected repo (confirmation, with an option to delete files) |
-| `enter` | Details: path, URL, last error in full, a ready-to-copy `git remote add` line |
+| `d` | Remove the selected repo: `k` keeps the mirror on disk, `D` deletes it |
+| `enter` | Details: URL, path, sync times, last error in full with a hint, and ready-to-copy `git remote add` and `git clone` lines |
 | `l` | View the end of the log |
-| `c` | Settings: root, interval, concurrency, timeout, stale_after |
-| `i` | Install or uninstall the launchd job |
+| `c` | Settings: root, interval, concurrency, timeout, stale_after, validated as you save |
+| `i` | Turn the schedule on (install the launchd job) or off (uninstall, after confirming) |
+| `r` | Refresh now |
 | `q` | Quit |
 
 **Behaviour**
@@ -268,8 +290,11 @@ packages as the CLI and contains no sync logic of its own.
   the background shows up live.
 - Syncs started from the TUI run in-process and take the same lock. If a sync is
   already running, the TUI says so instead of starting another.
-- Adding a repo suspends the TUI (`tea.ExecProcess`) and runs `kauri add <url>` in the
-  terminal, so host-key prompts and clone progress work exactly as on the command line.
+- Adding a repo suspends the TUI (`tea.ExecProcess`) and runs `kauri add --wait <url>`
+  in the terminal, so host-key prompts and clone progress work exactly as on the
+  command line. The hidden `--wait` flag keeps the result on screen until Enter.
+- Quitting during a sync started from the TUI cancels it, so git stops cleanly, and
+  quits once it has wound down.
 
 ## Using a mirror
 
@@ -297,9 +322,13 @@ internal/state/     state file: load, atomic save, derived status
 internal/gitx/      running git: environment, timeouts, error classification
 internal/syncer/    clone, sync one repo, worker pool, per-host short-circuit
 internal/lock/      flock wrapper
+internal/fileutil/  atomic writes and locked read-modify-write
 internal/agent/     launchd plist generation and launchctl
-internal/cli/       Cobra commands
-internal/tui/       Bubble Tea app
+internal/logging/   kauri.log with rotation
+internal/humanize/  "12m ago" and similar
+internal/core/      the operations: sync, add, remove, settings, status, agent
+internal/cli/       Cobra commands over core
+internal/tui/       Bubble Tea app over core
 ```
 
 Dependencies: Cobra, Bubble Tea / Bubbles / Lip Gloss, a TOML library. Everything else
@@ -315,7 +344,10 @@ comes from the standard library.
 - Error classification: tests against captured git/SSH stderr samples.
 - `agent`: golden-file test of the generated plist; `launchctl` sits behind an
   interface so it is not called in tests.
-- `tui`: model update tests for key actions, without rendering.
+- `tui`: tests drive the model with key presses against local origins and a fake
+  launchd, and check the rendered view: syncing, a sync running elsewhere, failures
+  with hints, removing with and without deleting, adding, settings validation,
+  turning the schedule on and off, the log, quitting during a sync, narrow terminals.
 - CI: GitHub Actions on macOS running `go vet` and `go test`.
 
 ## Milestones

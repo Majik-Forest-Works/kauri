@@ -346,6 +346,9 @@ func TestRunRecordsStateAndSkipsDownHosts(t *testing.T) {
 	if st.LastRun == nil || !st.LastRun.Scheduled || st.LastRun.Finished.IsZero() {
 		t.Errorf("last run = %+v", st.LastRun)
 	}
+	if !st.LastScheduled.Equal(st.LastRun.Started) {
+		t.Errorf("last scheduled = %v, want %v", st.LastScheduled, st.LastRun.Started)
+	}
 	if len(st.InProgress) != 0 {
 		t.Errorf("in progress after run = %v", st.InProgress)
 	}

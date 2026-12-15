@@ -1,27 +1,25 @@
 package cli
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
-	"path/filepath"
-	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
 
 	"github.com/Majik-Forest-Works/kauri/internal/config"
-	"github.com/Majik-Forest-Works/kauri/internal/gitx"
+	"github.com/Majik-Forest-Works/kauri/internal/core"
 	"github.com/Majik-Forest-Works/kauri/internal/humanize"
-	"github.com/Majik-Forest-Works/kauri/internal/lock"
 	"github.com/Majik-Forest-Works/kauri/internal/repo"
 	"github.com/Majik-Forest-Works/kauri/internal/state"
 	"github.com/Majik-Forest-Works/kauri/internal/syncer"
 )
 
 func (a *App) addCommand() *cobra.Command {
-	return &cobra.Command{
+	var wait bool
+	cmd := &cobra.Command{
 		Use:   "add <git-url>",
 		Short: "Clone a repository's mirror and add it to the list",
 		Long: "Clone a repository's mirror and add it to the list.\n\n" +
@@ -30,62 +28,52 @@ func (a *App) addCommand() *cobra.Command {
 		Example: "  kauri add git@github.com:acme/shop.git\n  kauri add git@gitlab.client.com:team/app.git",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			r, err := repo.Parse(args[0])
-			if err != nil {
-				return err
-			}
-			e, err := a.load()
-			if err != nil {
-				return err
-			}
-			// Check for a duplicate before spending time on the clone.
-			if err := e.cfg.Add(r); err != nil {
-				return err
-			}
-
-			s := a.syncer(e)
-			path := s.MirrorPath(r)
-			a.printf("Cloning %s into %s\n", r.Key(), path)
-			res := s.Clone(cmd.Context(), r, a.Interactive())
-			if res.Err != nil {
-				if cmd.Context().Err() != nil {
-					return ExitError{Code: 130}
+			err := a.add(cmd, args[0])
+			if wait {
+				// Started from the TUI: keep the output on screen until the
+				// user has read it.
+				if err != nil {
+					fmt.Fprintf(a.Stderr, "kauri: %v\n", err)
 				}
-				a.log().Warn("add failed", "repo", r.Key(), "url", r.URL, "error", res.Err)
-				return fmt.Errorf("could not clone %s: %w%s", r.Key(), res.Err, hint(res.Err))
+				a.printf("\nPress Enter to return to Kauri.")
+				bufio.NewReader(a.Stdin).ReadString('\n')
+				if err != nil {
+					return ExitError{Code: 1}
+				}
 			}
-
-			if err := config.Update(a.configPath(), func(c *config.Config) error { return c.Add(r) }); err != nil {
-				return err
-			}
-			s.Record(res)
-			a.log().Info("repo added", "repo", r.Key(), "url", r.URL, "path", path)
-
-			a.printf("Added %s\n", r.Key())
-			if res.DefaultBranch != "" {
-				a.printf("  default branch %s, latest commit %s\n", res.DefaultBranch, humanize.Ago(res.HeadCommitTime, a.Now()))
-			}
-			return nil
+			return err
 		},
 	}
+	cmd.Flags().BoolVar(&wait, "wait", false, "wait for Enter before exiting")
+	cmd.Flags().MarkHidden("wait")
+	return cmd
 }
 
-// hint suggests a fix for common failures.
-func hint(err error) string {
-	msg := strings.ToLower(err.Error())
-	var ge *gitx.Error
-	if errors.As(err, &ge) {
-		msg = strings.ToLower(ge.Stderr)
+func (a *App) add(cmd *cobra.Command, url string) error {
+	r, err := repo.Parse(url)
+	if err != nil {
+		return err
 	}
-	switch {
-	case strings.Contains(msg, "host key verification failed"):
-		return "\nssh does not know this host's key yet. Run `kauri add` from a terminal, or connect once with ssh to accept it."
-	case strings.Contains(msg, "permission denied"):
-		return "\nCheck that your SSH key has access to this repository."
-	case strings.Contains(msg, "repository not found"), strings.Contains(msg, "does not appear to be a git repository"):
-		return "\nCheck the URL, and that your account has access to the repository."
+	res, err := a.svc.Add(cmd.Context(), r, a.Interactive(), func(path string) {
+		a.printf("Cloning %s into %s\n", r.Key(), path)
+	})
+	if err != nil {
+		if cmd.Context().Err() != nil {
+			return ExitError{Code: 130}
+		}
+		if res.Repo.URL == "" {
+			return err // failed before cloning started, e.g. a duplicate
+		}
+		if hint := core.Hint(err); hint != "" {
+			return fmt.Errorf("could not clone %s: %w\n%s", r.Key(), err, hint)
+		}
+		return fmt.Errorf("could not clone %s: %w", r.Key(), err)
 	}
-	return ""
+	a.printf("Added %s\n", r.Key())
+	if res.DefaultBranch != "" {
+		a.printf("  default branch %s, latest commit %s\n", res.DefaultBranch, humanize.Ago(res.HeadCommitTime, a.Now()))
+	}
+	return nil
 }
 
 func (a *App) removeCommand() *cobra.Command {
@@ -102,89 +90,36 @@ func (a *App) removeCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			r, err := repo.Find(e.repos, args[0])
+			r, err := e.Find(args[0])
 			if err != nil {
 				return err
 			}
-			path := r.MirrorPath(e.root)
+			path := r.MirrorPath(e.Root)
 
-			if del {
-				if !yes {
-					if !a.Interactive() {
-						return errors.New("refusing to delete without confirmation; pass --yes")
-					}
-					if !a.confirm(fmt.Sprintf("Delete %s?", path)) {
-						a.printf("Nothing removed.\n")
-						return nil
-					}
+			if del && !yes {
+				if !a.Interactive() {
+					return errors.New("refusing to delete without confirmation; pass --yes")
 				}
-				// Don't delete a mirror while a sync may be writing to it.
-				l, err := lock.TryAcquire(a.syncLockPath())
-				if errors.Is(err, lock.ErrHeld) {
-					return errors.New("a sync is running; try again when it has finished")
-				} else if err != nil {
-					return err
+				if !a.confirm(fmt.Sprintf("Delete %s?", path)) {
+					a.printf("Nothing removed.\n")
+					return nil
 				}
-				defer l.Release()
 			}
-
-			if err := config.Update(a.configPath(), func(c *config.Config) error {
-				if !c.Remove(r.Key()) {
-					return fmt.Errorf("%s is not in the config", r.Key())
-				}
-				return nil
-			}); err != nil {
-				return err
-			}
-			if err := state.Update(a.statePath(), func(s *state.State) {
-				delete(s.Repos, r.Key())
-				s.SetInProgress(r.Key(), false)
-			}); err != nil {
+			if err := a.svc.Remove(cmd.Context(), e, r, del); err != nil {
 				return err
 			}
 			a.printf("Removed %s\n", r.Key())
-			a.log().Info("repo removed", "repo", r.Key(), "delete", del)
-
-			if !del {
-				if _, err := os.Stat(path); err == nil {
-					a.printf("The mirror is still at %s\n", path)
-				}
-				return nil
+			if del {
+				a.printf("Deleted %s\n", path)
+			} else if _, err := os.Stat(path); err == nil {
+				a.printf("The mirror is still at %s\n", path)
 			}
-			if err := a.deleteMirror(cmd, e.root, path); err != nil {
-				return err
-			}
-			a.printf("Deleted %s\n", path)
 			return nil
 		},
 	}
 	cmd.Flags().BoolVar(&del, "delete", false, "also delete the mirror from disk")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "don't ask for confirmation")
 	return cmd
-}
-
-// deleteMirror removes a mirror, but only if it really is a bare repository
-// inside root, then removes parent directories left empty.
-func (a *App) deleteMirror(cmd *cobra.Command, root, path string) error {
-	rel, err := filepath.Rel(root, path)
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
-		return fmt.Errorf("refusing to delete %s: it is not inside %s", path, root)
-	}
-	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if !(&gitx.Runner{}).IsBareRepo(cmd.Context(), path) {
-		return fmt.Errorf("refusing to delete %s: it is not a bare git repository", path)
-	}
-	if err := os.RemoveAll(path); err != nil {
-		return err
-	}
-	for dir := filepath.Dir(path); dir != root && strings.HasPrefix(dir, root); dir = filepath.Dir(dir) {
-		if os.Remove(dir) != nil { // fails when not empty
-			break
-		}
-	}
-	return nil
 }
 
 func (a *App) listCommand() *cobra.Command {
@@ -198,14 +133,14 @@ func (a *App) listCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if len(e.repos) == 0 {
+			if len(e.Repos) == 0 {
 				a.printf("No repositories yet. Add one with: kauri add <git-url>\n")
 				return nil
 			}
 			w := tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0)
 			fmt.Fprintln(w, "REPO\tMIRROR")
-			for _, r := range e.repos {
-				fmt.Fprintf(w, "%s\t%s\n", r.Key(), r.MirrorPath(e.root))
+			for _, r := range e.Repos {
+				fmt.Fprintf(w, "%s\t%s\n", r.Key(), r.MirrorPath(e.Root))
 			}
 			return w.Flush()
 		},
@@ -224,12 +159,11 @@ func (a *App) syncCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			repos := e.repos
+			var repos []repo.Repo // nil means all
 			if len(args) > 0 {
-				repos = nil
 				seen := map[string]bool{}
 				for _, q := range args {
-					r, err := repo.Find(e.repos, q)
+					r, err := e.Find(q)
 					if err != nil {
 						return err
 					}
@@ -239,40 +173,25 @@ func (a *App) syncCommand() *cobra.Command {
 					}
 				}
 			}
-			if len(repos) == 0 {
+			if len(e.Repos) == 0 {
 				if !scheduled {
 					a.printf("No repositories yet. Add one with: kauri add <git-url>\n")
 				}
 				return nil
 			}
 
-			l, err := lock.TryAcquire(a.syncLockPath())
-			if errors.Is(err, lock.ErrHeld) {
-				if scheduled {
-					a.log().Info("scheduled sync skipped: a sync is already running")
-					return nil // the run already in progress does the work
-				}
-				return errors.New("a sync is already running")
-			} else if err != nil {
-				return err
-			}
-			defer l.Release()
-
-			if len(args) == 0 {
-				keys := make([]string, len(e.repos))
-				for i, r := range e.repos {
-					keys[i] = r.Key()
-				}
-				if err := state.Update(a.statePath(), func(s *state.State) { s.Retain(keys) }); err != nil {
-					return err
-				}
-			}
-
 			opts := syncer.RunOptions{Scheduled: scheduled}
 			if !scheduled {
 				opts.OnResult = a.printResult
 			}
-			results := a.syncer(e).Run(cmd.Context(), repos, opts)
+			results, err := a.svc.Sync(cmd.Context(), e, repos, opts)
+			if errors.Is(err, core.ErrSyncRunning) && scheduled {
+				a.svc.Log().Info("scheduled sync skipped: a sync is already running")
+				return nil // the run already in progress does the work
+			}
+			if err != nil {
+				return err
+			}
 
 			if cmd.Context().Err() != nil {
 				return ExitError{Code: 130}
@@ -323,11 +242,11 @@ func (a *App) pathCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			r, err := repo.Find(e.repos, args[0])
+			r, err := e.Find(args[0])
 			if err != nil {
 				return err
 			}
-			a.printf("%s\n", r.MirrorPath(e.root))
+			a.printf("%s\n", r.MirrorPath(e.Root))
 			return nil
 		},
 	}
@@ -360,7 +279,7 @@ func (a *App) configCommand() *cobra.Command {
 				return err
 			}
 			if len(args) == 1 {
-				v, err := e.cfg.Get(args[0])
+				v, err := e.Config.Get(args[0])
 				if err != nil {
 					return err
 				}
@@ -369,11 +288,11 @@ func (a *App) configCommand() *cobra.Command {
 			}
 			w := tabwriter.NewWriter(a.Stdout, 0, 4, 1, ' ', 0)
 			for _, k := range config.Keys {
-				v, _ := e.cfg.Get(k)
+				v, _ := e.Config.Get(k)
 				fmt.Fprintf(w, "%s\t= %s\n", k, v)
 			}
 			w.Flush()
-			a.printf("\nConfig file: %s\n", a.configPath())
+			a.printf("\nConfig file: %s\n", a.svc.ConfigPath())
 			return nil
 		},
 	}
@@ -385,32 +304,19 @@ func (a *App) configCommand() *cobra.Command {
 		Args:      cobra.ExactArgs(2),
 		ValidArgs: config.Keys,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			e, err := a.load()
+			res, err := a.svc.Set(cmd.Context(), args[0], args[1])
+			if res.Value != "" {
+				a.printf("%s = %s\n", args[0], res.Value)
+			}
 			if err != nil {
 				return err
 			}
-			if err := config.Update(a.configPath(), func(c *config.Config) error {
-				return c.Set(args[0], args[1])
-			}); err != nil {
-				return err
+			if res.AgentUpdated {
+				a.printf("Updated the launchd job to run every %s.\n", config.FormatDuration(res.AgentEvery))
 			}
-			after, err := a.load()
-			if err != nil {
-				return err
-			}
-			v, _ := after.cfg.Get(args[0])
-			a.printf("%s = %s\n", args[0], v)
-
-			if args[0] == "interval" {
-				if err := a.reloadAgentIfInstalled(cmd.Context()); err != nil {
-					return err
-				}
-			}
-			if args[0] == "root" && after.root != e.root {
-				if entries, err := os.ReadDir(e.root); err == nil && len(entries) > 0 {
-					a.printf("Mirrors in %s were not moved. Move them to %s yourself,\n"+
-						"or the next sync will clone them again there.\n", e.root, after.root)
-				}
+			if res.RootMoved {
+				a.printf("Mirrors in %s were not moved. Move them to %s yourself,\n"+
+					"or the next sync will clone them again there.\n", res.OldRoot, res.NewRoot)
 			}
 			return nil
 		},
