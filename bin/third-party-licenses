@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Writes the licences of the Go modules compiled into kauri to the given file,
+# for release archives. Usage: bin/third-party-licenses <output-file>
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out=${1:?usage: bin/third-party-licenses <output-file>}
+
+{
+  echo "Kauri includes the following third-party software."
+  go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' ./cmd/kauri |
+    sort -u |
+    while read -r path version dir; do
+      license=$(find "$dir" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' \) | sort | head -1)
+      if [ -z "$license" ]; then
+        echo "no licence file found for $path" >&2
+        exit 1
+      fi
+      printf '\n================================================================\n%s %s\n================================================================\n\n' "$path" "$version"
+      cat "$license"
+      notice=$(find "$dir" -maxdepth 1 -type f -iname 'NOTICE*' | head -1)
+      if [ -n "$notice" ]; then
+        printf '\n'
+        cat "$notice"
+      fi
+    done
+} > "$out"

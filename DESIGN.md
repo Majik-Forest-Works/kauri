@@ -434,7 +434,11 @@ internal/humanize/  "12m ago" and similar
 internal/core/      the operations: sync, add, remove, settings, status, agent
 internal/cli/       Cobra commands over core
 internal/tui/       Bubble Tea app over core
+bin/ci              the CI checks, run locally and by GitHub Actions
+packaging/homebrew/ the Homebrew formula, for the tap
 ```
+
+Releases are built by GoReleaser from a tag; see [RELEASING.md](RELEASING.md).
 
 Dependencies: Cobra, Bubble Tea / Bubbles / Lip Gloss, a TOML library. Everything else
 comes from the standard library.

@@ -1,0 +1,40 @@
+# Builds Kauri's release archives. See RELEASING.md.
+version: 2
+project_name: kauri
+
+before:
+  hooks:
+    - bin/third-party-licenses THIRD_PARTY_LICENSES.txt
+
+builds:
+  - main: ./cmd/kauri
+    binary: kauri
+    env: [CGO_ENABLED=0]
+    goos: [darwin]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X main.version={{ .Version }}"]
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+# One binary for Apple silicon and Intel Macs.
+universal_binaries:
+  - replace: true
+
+archives:
+  - formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_macos"
+    files:
+      - LICENSE
+      - README.md
+      - CHANGELOG.md
+      - THIRD_PARTY_LICENSES.txt
+
+checksum:
+  name_template: checksums.txt
+
+# Release notes come from CHANGELOG.md, by hand.
+changelog:
+  disable: true
+
+release:
+  draft: true

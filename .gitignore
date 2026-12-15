@@ -1,2 +1,4 @@
 # Built binary
 /kauri
+/dist/
+/THIRD_PARTY_LICENSES.txt
