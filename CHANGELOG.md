@@ -6,6 +6,11 @@ All notable changes to Kauri are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Building Kauri needs Go 1.27 or later. `go install` with an older Go fetches
+  Go 1.27 automatically.
+
 ## [0.1.0] - 2026-12-15
 
 The first release.
