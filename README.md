@@ -50,12 +50,21 @@ scripting and an interactive terminal view for keeping an eye on things.
 
 ## Install
 
+With [Homebrew](https://brew.sh):
+
+```sh
+brew install majik-forest-works/tap/kauri
+```
+
+Or with Go:
+
 ```sh
 go install github.com/Majik-Forest-Works/kauri/cmd/kauri@latest
 ```
 
 This puts `kauri` in `$(go env GOPATH)/bin`, usually `~/go/bin`. Make sure that folder
-is on your `PATH`.
+is on your `PATH`. If you switch between a Homebrew and a `go install` copy, run
+`kauri agent install` again so the launchd job runs the one you kept.
 
 To build from a checkout instead:
 

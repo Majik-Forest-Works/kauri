@@ -5,7 +5,7 @@ class Kauri < Formula
   desc "Keep local mirrors of your git repositories up to date"
   homepage "https://github.com/Majik-Forest-Works/kauri"
   url "https://github.com/Majik-Forest-Works/kauri/archive/refs/tags/v0.1.0.tar.gz"
-  sha256 "REPLACE_WITH_SHA256_OF_THE_TARBALL"
+  sha256 "6fb9bb8f8be858b9b2f3a55257cc43ca56aaeda6e47fd1a1d7f397ab2b834901"
   license "MIT"
   head "https://github.com/Majik-Forest-Works/kauri.git", branch: "main"
 

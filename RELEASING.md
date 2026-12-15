@@ -4,11 +4,15 @@ Notes for maintainers.
 
 ## One-time setup
 
-- A tap repository, `Majik-Forest-Works/homebrew-tap`, with the formula at
-  `Formula/kauri.rb`, copied from [packaging/homebrew/kauri.rb](packaging/homebrew/kauri.rb).
-  Users then install with `brew install majik-forest-works/tap/kauri`.
-- Private vulnerability reporting turned on, under the repository's Settings → Security,
-  as [SECURITY.md](SECURITY.md) relies on it.
+Done for 0.1.0:
+
+- The tap, [Majik-Forest-Works/homebrew-tap](https://github.com/Majik-Forest-Works/homebrew-tap),
+  with the formula at `Formula/kauri.rb`, a copy of
+  [packaging/homebrew/kauri.rb](packaging/homebrew/kauri.rb). Users install with
+  `brew install majik-forest-works/tap/kauri`. The tap is a SHA-1 repository: GitHub
+  creates repositories as SHA-1 unless SHA-256 is chosen in its web interface.
+- Private vulnerability reporting, under the repository's Settings → Security, which
+  [SECURITY.md](SECURITY.md) relies on.
 
 ## Each release
 
@@ -27,7 +31,8 @@ Notes for maintainers.
    and creates a **draft** GitHub release with the archive, the third-party licences
    and `checksums.txt`.
 4. Check the draft, paste the version's CHANGELOG section into the notes, and publish.
-5. Update the tap's formula: set `url` to the new tag's source tarball and `sha256` to
+5. Update the formula, in this repository's `packaging/homebrew/kauri.rb` and in the
+   tap's `Formula/kauri.rb`: set `url` to the new tag's source tarball and `sha256` to
    its checksum:
 
    ```sh
