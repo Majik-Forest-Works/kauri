@@ -1,0 +1,65 @@
+name: Bug report
+description: Something doesn't work as described
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a problem. For security problems, please don't use an
+        issue: see SECURITY.md.
+
+        Before pasting output, remove anything private, such as repository names or
+        hosts you'd rather not share.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. kauri add …
+        2. kauri sync
+    validations:
+      required: true
+  - type: input
+    id: kauri-version
+    attributes:
+      label: kauri version
+      description: Output of `kauri version`
+    validations:
+      required: true
+  - type: input
+    id: git-version
+    attributes:
+      label: git version
+      description: Output of `git --version`
+    validations:
+      required: true
+  - type: input
+    id: macos-version
+    attributes:
+      label: macOS version
+      description: Output of `sw_vers -productVersion`
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install Kauri?
+      options: [Homebrew, go install, Built from source, Other]
+    validations:
+      required: true
+  - type: textarea
+    id: agent
+    attributes:
+      label: Output of `kauri agent status`
+      render: text
+  - type: textarea
+    id: log
+    attributes:
+      label: Relevant lines from ~/Library/Logs/kauri/kauri.log
+      render: text
