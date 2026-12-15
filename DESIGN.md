@@ -204,23 +204,37 @@ and loads it with `launchctl bootstrap gui/<uid>`.
 - `StartInterval`: the `interval` setting in seconds. When the Mac wakes from sleep,
   launchd runs one catch-up sync rather than one per missed interval.
 - `RunAtLoad`: true, so a sync also runs at login and right after install.
-- `EnvironmentVariables.PATH`: launchd's default PATH is minimal, so install records the
-  directories of the `git` and `ssh` found in your shell's PATH (e.g. Homebrew git).
+- `EnvironmentVariables`:
+  - `PATH`: launchd's default PATH is minimal, so install records the directories of
+    the `git` and `ssh` found in your shell's PATH (e.g. Homebrew git).
+  - `KAURI_CONFIG_DIR` and `KAURI_LOG_DIR`: the directories the installing command
+    used, so the job always reads the same config and writes the same log.
 - `ProcessType: Background` and `LowPriorityIO: true`.
 - stdout and stderr go to `~/Library/Logs/kauri/launchd.log`, which should normally stay
   empty; it catches crashes.
 
+Install unloads an already-loaded job first. launchd finishes a bootout asynchronously,
+so the following bootstrap is retried for a few seconds. Install refuses to run from a
+temporary `go run` build, whose binary would soon disappear.
+
 `uninstall` runs `launchctl bootout` and removes the plist. `status` reports whether the
-plist exists, whether launchd has it loaded, and its last exit status.
+plist exists, whether launchd has it loaded, its runs and last exit code, and problems
+that need a reinstall: an interval that differs from the config, a program that no
+longer exists or differs from the running kauri, or a different config directory.
+It exits 1 when the job is not loaded or has problems.
 
 It is a per-user LaunchAgent, not a system LaunchDaemon, so it runs as you with your SSH
 keys and config.
 
 ## Logging
 
-`~/Library/Logs/kauri/kauri.log`, one line per event (Go `slog` text format): run start
-and end, each repo's result and duration, git's stderr on failure. Rotated at 5 MB,
-keeping one previous file.
+`~/Library/Logs/kauri/kauri.log` (or `$KAURI_LOG_DIR/kauri.log`), one line per event
+(Go `slog` text format): run start and end, each repo's result and duration, git's
+stderr on failure, repos added and removed, job changes and command errors. Only
+commands that change something log, so `kauri status` never creates the file. The log is
+rotated when a command starts and finds it over 5 MB, keeping one previous file
+(`kauri.log.1`). That check also deletes the previous file once its last entry is more
+than 90 days old.
 
 ## TUI
 

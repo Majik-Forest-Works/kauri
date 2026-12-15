@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.majikforestworks.kauri</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/kauri</string>
+		<string>sync</string>
+		<string>--scheduled</string>
+	</array>
+	<key>StartInterval</key>
+	<integer>3600</integer>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>LowPriorityIO</key>
+	<true/>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>KAURI_CONFIG_DIR</key>
+		<string>/Users/me/.config/kauri</string>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>/Users/me/Library/Logs/kauri/launchd.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/me/Library/Logs/kauri/launchd.log</string>
+</dict>
+</plist>

@@ -7,9 +7,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Majik-Forest-Works/kauri/internal/agent"
 	"github.com/Majik-Forest-Works/kauri/internal/lock"
 )
 
@@ -18,6 +21,30 @@ type harness struct {
 	dir     string
 	root    string
 	confDir string
+	logDir  string
+	program string
+	launchd *fakeLaunchctl
+	agent   *agent.Manager
+}
+
+// fakeLaunchctl stands in for launchd so tests never touch the real one.
+type fakeLaunchctl struct{ loaded map[string]bool }
+
+func (f *fakeLaunchctl) Bootstrap(_ context.Context, plist string) error {
+	f.loaded[agent.Label] = true
+	return nil
+}
+
+func (f *fakeLaunchctl) Bootout(_ context.Context, label string) error {
+	delete(f.loaded, label)
+	return nil
+}
+
+func (f *fakeLaunchctl) Print(_ context.Context, label string) (string, error) {
+	if !f.loaded[label] {
+		return "", agent.ErrNotLoaded
+	}
+	return "\tstate = not running\n\truns = 1\n\tlast exit code = 0\n", nil
 }
 
 func newHarness(t *testing.T) *harness {
@@ -28,7 +55,22 @@ func newHarness(t *testing.T) *harness {
 	t.Setenv("GIT_CONFIG_GLOBAL", global)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("GIT_SSH_COMMAND", "ssh")
-	return &harness{t: t, dir: dir, root: filepath.Join(dir, "mirrors"), confDir: filepath.Join(dir, "config")}
+	h := &harness{
+		t: t, dir: dir,
+		root:    filepath.Join(dir, "mirrors"),
+		confDir: filepath.Join(dir, "config"),
+		logDir:  filepath.Join(dir, "logs"),
+		program: filepath.Join(dir, "bin", "kauri"),
+		launchd: &fakeLaunchctl{loaded: map[string]bool{}},
+	}
+	os.MkdirAll(filepath.Dir(h.program), 0o755)
+	os.WriteFile(h.program, nil, 0o755)
+	h.agent = &agent.Manager{
+		Label:     agent.Label,
+		PlistPath: filepath.Join(dir, "LaunchAgents", agent.Label+".plist"),
+		Launchctl: h.launchd,
+	}
+	return h
 }
 
 // origin creates a bare repository with one commit and returns its file:// URL.
@@ -59,6 +101,9 @@ func (h *harness) run(stdin string, args ...string) (int, string) {
 		Stdout:      &out,
 		Stderr:      &out,
 		Interactive: func() bool { return stdin != "" },
+		LogDir:      h.logDir,
+		Agent:       h.agent,
+		Program:     func() (string, error) { return h.program, nil },
 	}
 	code := app.Execute(context.Background(), args)
 	return code, out.String()
@@ -212,5 +257,114 @@ func TestConfigErrors(t *testing.T) {
 	}
 	if code, _ := h.run("", "path", "nothing"); code == 0 {
 		t.Error("path of unknown repo succeeded")
+	}
+}
+
+func TestAgentLifecycle(t *testing.T) {
+	h := newHarness(t)
+
+	if code, out := h.run("", "agent", "status"); code != 1 || !strings.Contains(out, "not installed") {
+		t.Errorf("status before install: exit %d: %s", code, out)
+	}
+
+	out := h.mustRun("agent", "install")
+	if !strings.Contains(out, "every 1h") || !strings.Contains(out, "no repositories yet") {
+		t.Errorf("install output: %s", out)
+	}
+	if !h.launchd.loaded[agent.Label] {
+		t.Fatal("job not loaded")
+	}
+	plist := func() agent.Installed {
+		data, err := os.ReadFile(h.agent.PlistPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inst, err := agent.ParsePlist(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return inst
+	}
+	inst := plist()
+	if inst.Program != h.program || strings.Join(inst.Args, " ") != "sync --scheduled" ||
+		inst.Env["KAURI_CONFIG_DIR"] != h.confDir || inst.Env["KAURI_LOG_DIR"] != h.logDir || !strings.Contains(inst.Env["PATH"], "/usr/bin") {
+		t.Errorf("plist = %+v", inst)
+	}
+
+	if out := h.mustRun("agent", "status"); !regexp.MustCompile(`Loaded:\s+yes`).MatchString(out) {
+		t.Errorf("status after install: %s", out)
+	}
+
+	// Changing the interval rewrites and reloads the job.
+	out = h.mustRun("config", "set", "interval", "30m")
+	if !strings.Contains(out, "Updated the launchd job to run every 30m") {
+		t.Errorf("config set interval: %s", out)
+	}
+	if plist().Every != 30*time.Minute {
+		t.Errorf("interval in plist = %v", plist().Every)
+	}
+
+	// A job that disagrees with the config is reported.
+	h.mustRun("agent", "install")
+	cfg := filepath.Join(h.confDir, "config.toml")
+	data, _ := os.ReadFile(cfg)
+	os.WriteFile(cfg, []byte(strings.Replace(string(data), `interval = "30m"`, `interval = "2h"`, 1)), 0o644)
+	if code, out := h.run("", "agent", "status"); code != 1 || !strings.Contains(out, "config says 2h") {
+		t.Errorf("status with stale interval: exit %d: %s", code, out)
+	}
+
+	// A job pointing at a binary that is gone is reported.
+	os.Remove(h.program)
+	if code, out := h.run("", "agent", "status"); code != 1 || !strings.Contains(out, "no longer exists") {
+		t.Errorf("status with missing program: exit %d: %s", code, out)
+	}
+
+	if out := h.mustRun("agent", "uninstall"); !strings.Contains(out, "Removed") {
+		t.Errorf("uninstall: %s", out)
+	}
+	if _, err := os.Stat(h.agent.PlistPath); !os.IsNotExist(err) {
+		t.Error("plist still exists")
+	}
+	if h.launchd.loaded[agent.Label] {
+		t.Error("job still loaded")
+	}
+	if out := h.mustRun("agent", "uninstall"); !strings.Contains(out, "not installed") {
+		t.Errorf("second uninstall: %s", out)
+	}
+}
+
+func TestConfigSetIntervalWithoutAgent(t *testing.T) {
+	h := newHarness(t)
+	out := h.mustRun("config", "set", "interval", "2h")
+	if strings.Contains(out, "launchd") {
+		t.Errorf("interval change touched the job although none is installed: %s", out)
+	}
+	if _, err := os.Stat(h.agent.PlistPath); !os.IsNotExist(err) {
+		t.Error("plist created")
+	}
+}
+
+func TestLogging(t *testing.T) {
+	h := newHarness(t)
+	url, _ := h.origin("shop")
+	h.mustRun("config", "set", "root", h.root)
+	h.mustRun("status")
+	if _, err := os.Stat(h.logDir); !os.IsNotExist(err) {
+		t.Error("a read-only command created the log")
+	}
+
+	h.mustRun("add", url)
+	h.mustRun("sync")
+	h.run("", "sync", "nothing")
+	h.mustRun("remove", "shop")
+
+	data, err := os.ReadFile(filepath.Join(h.logDir, "kauri.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"repo added", "sync started", "repo synced", "sync finished", "repo removed"} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("log lacks %q:\n%s", want, data)
+		}
 	}
 }

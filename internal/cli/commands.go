@@ -51,6 +51,7 @@ func (a *App) addCommand() *cobra.Command {
 				if cmd.Context().Err() != nil {
 					return ExitError{Code: 130}
 				}
+				a.log().Warn("add failed", "repo", r.Key(), "url", r.URL, "error", res.Err)
 				return fmt.Errorf("could not clone %s: %w%s", r.Key(), res.Err, hint(res.Err))
 			}
 
@@ -58,6 +59,7 @@ func (a *App) addCommand() *cobra.Command {
 				return err
 			}
 			s.Record(res)
+			a.log().Info("repo added", "repo", r.Key(), "url", r.URL, "path", path)
 
 			a.printf("Added %s\n", r.Key())
 			if res.DefaultBranch != "" {
@@ -141,6 +143,7 @@ func (a *App) removeCommand() *cobra.Command {
 				return err
 			}
 			a.printf("Removed %s\n", r.Key())
+			a.log().Info("repo removed", "repo", r.Key(), "delete", del)
 
 			if !del {
 				if _, err := os.Stat(path); err == nil {
@@ -246,6 +249,7 @@ func (a *App) syncCommand() *cobra.Command {
 			l, err := lock.TryAcquire(a.syncLockPath())
 			if errors.Is(err, lock.ErrHeld) {
 				if scheduled {
+					a.log().Info("scheduled sync skipped: a sync is already running")
 					return nil // the run already in progress does the work
 				}
 				return errors.New("a sync is already running")
@@ -397,6 +401,11 @@ func (a *App) configCommand() *cobra.Command {
 			v, _ := after.cfg.Get(args[0])
 			a.printf("%s = %s\n", args[0], v)
 
+			if args[0] == "interval" {
+				if err := a.reloadAgentIfInstalled(cmd.Context()); err != nil {
+					return err
+				}
+			}
 			if args[0] == "root" && after.root != e.root {
 				if entries, err := os.ReadDir(e.root); err == nil && len(entries) > 0 {
 					a.printf("Mirrors in %s were not moved. Move them to %s yourself,\n"+
