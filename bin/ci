@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# Runs Kauri's CI checks: formatting, vet, tests with the race detector, and a
-# build. GitHub Actions runs this same script, so a local pass means CI passes.
+# Runs Kauri's CI checks: formatting, go.mod tidiness, vet, staticcheck,
+# govulncheck, tests with the race detector, and a build. GitHub Actions runs
+# this same script, so a local pass means CI passes.
+#
+# staticcheck and govulncheck are run at pinned versions with `go run`, so
+# they need network access the first time.
 #
 # Usage: bin/ci
 set -euo pipefail
@@ -42,8 +46,19 @@ if [ -n "$unformatted" ]; then
   exit 1
 fi
 
+step "Check go.mod and go.sum are tidy"
+go mod tidy -diff
+
 step "Vet"
 go vet ./...
+
+step "Staticcheck"
+go run honnef.co/go/tools/cmd/staticcheck@2026.2.2 ./...
+
+step "Known vulnerabilities"
+# Fails on vulnerabilities the code can reach, including ones in the Go
+# standard library: update Go if it reports one there.
+go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
 step "Test"
 go test -race ./...
