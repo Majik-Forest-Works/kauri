@@ -462,15 +462,15 @@ comes from the standard library.
   config allows it; credentials are neither accepted nor logged.
 - Tests that use git hide the developer's own git config (`GIT_CONFIG_GLOBAL`), so
   settings such as `url.insteadOf` can't change their outcome.
-- CI: `bin/ci`, run by GitHub Actions on macOS with the latest patch releases of the
-  oldest and newest supported Go: gofmt, `go mod tidy -diff`, `go vet`, staticcheck,
-  govulncheck, `go test -race` and a build.
+- CI: `bin/ci`, run by GitHub Actions on macOS with the latest Go release: gofmt,
+  `go mod tidy -diff`, `go vet`, staticcheck, govulncheck, `go test -race` and a
+  build.
 
 ## Requirements
 
 - macOS.
 - git 2.29 or later, for SHA-256 repositories and `--object-format`.
-- Go 1.26 or later to build.
+- Go 1.27 or later to build.
 
 ## Possible later work
 

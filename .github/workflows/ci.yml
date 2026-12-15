@@ -10,19 +10,13 @@ permissions:
 
 jobs:
   test:
+    name: test (Go stable)
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # The latest patch release of the oldest Go that go.mod allows, and of
-        # the newest.
-        go: [oldstable, stable]
-    name: test (Go ${{ matrix.go }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: ${{ matrix.go }}
+          go-version: stable
           check-latest: true
       - name: CI
         run: bin/ci

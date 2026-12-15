@@ -46,7 +46,7 @@ scripting and an interactive terminal view for keeping an eye on things.
 - Access to your repositories that works without typing anything, because scheduled
   syncs run unattended: SSH keys without a passphrase or loaded in an agent, or HTTPS
   credentials stored in the macOS keychain.
-- Go 1.26 or later, to build Kauri.
+- Go 1.27 or later, to build Kauri.
 
 ## Install
 

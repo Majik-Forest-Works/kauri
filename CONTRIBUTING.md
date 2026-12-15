@@ -12,7 +12,7 @@ Thanks for taking the time. Bug reports, fixes and small improvements are welcom
 
 ## Development
 
-You need macOS, Go 1.26 or later and git 2.29 or later.
+You need macOS, Go 1.27 or later and git 2.29 or later.
 
 ```sh
 go build -o kauri ./cmd/kauri
