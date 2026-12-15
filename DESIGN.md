@@ -1,0 +1,315 @@
+# Kauri — Design
+
+Kauri keeps an up-to-date local copy of the git repositories you care about, so you can
+still pull from them when GitHub or GitLab is down, or when a repository is lost.
+
+It is a single Go binary for macOS: a CLI, a TUI, and a launchd job that syncs on a
+schedule using plain `git fetch`.
+
+## Goals
+
+- Keep a current copy of each added repository's branches and tags on the local disk.
+- Work with any git host reachable over SSH or HTTPS: GitHub, GitLab.com, self-hosted GitLab.
+- Run unattended on a schedule and make failures visible, especially failures that go
+  unnoticed for weeks (expired keys, revoked access).
+- Be simple to install and understand, so it can later be shared and open sourced.
+
+## Non-goals (v1)
+
+- Host APIs: no org/group discovery, tokens, issues, merge requests, wikis, releases or CI data.
+- Git LFS objects and submodules.
+- Keeping history the origin has deleted. The copy mirrors the origin as it is now,
+  including force-pushes and deleted branches.
+- Working-tree checkouts. Mirrors are bare repositories that you clone or fetch from.
+- Linux and Windows. The scheduler is isolated so they can be added later.
+- Notifications. `kauri status` and the TUI are the failure signal for now.
+
+## Concepts
+
+**Mirror.** A bare repository at `<root>/<host>/<path>.git`, for example
+`~/kauri/github.com/acme/shop.git` or `~/kauri/gitlab.client.com/team/sub/app.git`.
+Only `refs/heads/*` and `refs/tags/*` are fetched. Host-specific refs such as GitHub's
+`refs/pull/*` and GitLab's `refs/merge-requests/*` are left out.
+
+**Repo key.** `<host>/<path>`, derived from the URL, e.g. `github.com/acme/shop`. It is
+the identity of a repository everywhere in Kauri. Commands accept any unique suffix of
+the key, so `shop` or `acme/shop` both work. An ambiguous suffix is an error that lists
+the matches.
+
+Supported URL forms:
+
+- `git@host:owner/repo.git` (scp-like SSH)
+- `ssh://[user@]host[:port]/owner/repo.git`
+- `https://host/owner/repo.git`
+
+The `.git` suffix is optional. GitLab subgroups (`group/sub/repo`) are supported. A
+non-default SSH port is not part of the key.
+
+## Commands
+
+Running `kauri` with no arguments opens the TUI when attached to a terminal, and prints
+help otherwise.
+
+| Command | Behaviour |
+|---|---|
+| `kauri add <url>` | Clones the mirror in the foreground, then adds it to the config. See [Adding a repository](#adding-a-repository). |
+| `kauri remove <repo> [--delete] [--yes]` | Removes the repo from the config and state. Files stay on disk unless `--delete` is given, which asks for confirmation unless `--yes`. |
+| `kauri list` | Lists keys and mirror paths. |
+| `kauri sync [repo...]` | Syncs all repos, or the named ones. Exits 1 if any repo failed. |
+| `kauri status [--json]` | Shows per-repo status. Exits 0 when everything is healthy, 1 if anything is failing or stale. |
+| `kauri path <repo>` | Prints the mirror's absolute path. |
+| `kauri config get [key]` / `kauri config set <key> <value>` | Reads or changes settings. |
+| `kauri agent install` / `uninstall` / `status` | Manages the launchd job. |
+| `kauri version` | Prints the version. |
+
+launchd runs `kauri sync --scheduled`. The `--scheduled` flag changes only locking and
+exit behaviour (see [Locking](#locking)).
+
+## Configuration
+
+`~/.config/kauri/config.toml` (or `$XDG_CONFIG_HOME/kauri/config.toml`):
+
+```toml
+root        = "~/kauri"   # where mirrors live
+interval    = "1h"        # schedule for the launchd job; minimum 5m
+concurrency = 4           # repos synced at the same time
+timeout     = "10m"       # per git command
+stale_after = "24h"       # no successful sync for this long => stale
+
+[[repo]]
+url = "git@github.com:acme/shop.git"
+
+[[repo]]
+url = "git@gitlab.client.com:team/sub/app.git"
+```
+
+- Only `url` is stored per repo. The key and path are derived from it.
+- The file is written atomically (temp file + rename). Hand edits are supported.
+- `kauri config set interval` rewrites and reloads the launchd job if it is installed.
+- `kauri config set root` does not move existing mirrors. It prints the old location;
+  you can move the folder yourself, and any mirror missing from the new root is cloned
+  again on the next sync.
+
+## State
+
+`~/.config/kauri/state.json`, written atomically after each repo finishes:
+
+```json
+{
+  "version": 1,
+  "last_run": { "started": "…", "finished": "…", "scheduled": true },
+  "repos": {
+    "github.com/acme/shop": {
+      "status": "ok",
+      "last_attempt": "2026-12-15T10:00:03Z",
+      "last_success": "2026-12-15T10:00:03Z",
+      "last_error": "",
+      "consecutive_failures": 0,
+      "default_branch": "main",
+      "head_commit": "3f2a1c9…",
+      "head_commit_time": "2026-12-14T16:22:10Z"
+    }
+  }
+}
+```
+
+### Repo status
+
+| Status | Meaning |
+|---|---|
+| `new` | In the config, never synced successfully. |
+| `ok` | The last sync succeeded. |
+| `unreachable` | The last sync failed on the network: DNS failure, timeout, connection refused, host down. Expected when offline or when the host has an outage. |
+| `failing` | The last sync failed for any other reason: authentication, repository not found, disk error. Needs attention. |
+| `syncing` | A sync of this repo is running now (derived, see below). |
+| `stale` | Overlay on the above: no successful sync within `stale_after`. |
+
+`unreachable` and `failing` are told apart by matching git's stderr against known
+network-error messages. Anything unrecognised counts as `failing`.
+
+## Syncing
+
+### One repository
+
+All git commands run with:
+
+- `GIT_TERMINAL_PROMPT=0` and `GCM_INTERACTIVE=never`, so nothing can wait for input.
+- `GIT_SSH_COMMAND` set to the user's own SSH command (`core.sshCommand`, default `ssh`)
+  plus `-o BatchMode=yes -o ConnectTimeout=30`.
+- A timeout (`timeout` setting). On expiry the whole process group is killed.
+
+Steps:
+
+1. If the mirror is missing, clone it (as in [Adding a repository](#adding-a-repository),
+   but non-interactive). If the path exists but is not a bare git repository, fail
+   without touching it.
+2. Make sure `remote.origin.url` matches the config, so a URL edited in the config is used.
+3. `git ls-remote --symref origin HEAD` to learn the default branch, and point the
+   mirror's `HEAD` at it. This keeps `git clone <mirror>` checking out the right branch,
+   including after a `master` → `main` rename.
+4. `git fetch --prune origin` with the refspecs
+   `+refs/heads/*:refs/heads/*` and `+refs/tags/*:refs/tags/*`.
+5. Read `HEAD`'s commit and commit time for the state file.
+
+Git's own `gc --auto` keeps the mirror tidy; Kauri does no extra maintenance.
+
+### A run
+
+- Repos are synced by a worker pool of `concurrency` workers.
+- If a repo on a host comes back `unreachable`, the remaining repos on that host are
+  marked `unreachable` without trying, so a down host costs one timeout, not fifteen.
+- Every result is logged and written to the state file as it completes.
+
+### Locking
+
+A single lock file, `~/.config/kauri/kauri.lock` (`flock`), is held for the whole of a
+sync run, whether started by launchd, the CLI or the TUI.
+
+- A scheduled run that finds the lock held exits 0 quietly.
+- A manual `kauri sync` that finds the lock held says a sync is already running and exits 1.
+- The process holding the lock records which repos are in progress in the state file.
+  Readers only treat a repo as `syncing` if the lock is actually held, so a crashed run
+  can't leave a repo stuck as `syncing`.
+
+## Adding a repository
+
+`kauri add <url>`:
+
+1. Parse the URL and derive the key and path. Refuse duplicates.
+2. Clone in the foreground with stdin and the terminal attached and **without**
+   `BatchMode`, so SSH can ask you to accept an unknown host key. That is when you
+   confirm the client's GitLab host key, rather than having a background sync fail.
+3. The clone goes to a temporary directory next to the final path and is renamed into
+   place only on success, so a half-finished clone never looks like a mirror. A clone
+   is `git init --bare`, setting `origin` and the refspecs above, then the sync steps.
+4. If the target path already holds a bare repository whose `origin` matches, it is
+   adopted instead of cloned.
+5. Only after a successful clone is the repo written to the config.
+
+## Scheduling (launchd)
+
+`kauri agent install` writes `~/Library/LaunchAgents/com.majikforestworks.kauri.plist`
+and loads it with `launchctl bootstrap gui/<uid>`.
+
+- `ProgramArguments`: `<kauri path> sync --scheduled`. The path is the running binary's
+  path; when it is inside Homebrew's Cellar, the stable `/opt/homebrew/bin/kauri`
+  symlink is used instead so upgrades don't break the job.
+- `StartInterval`: the `interval` setting in seconds. When the Mac wakes from sleep,
+  launchd runs one catch-up sync rather than one per missed interval.
+- `RunAtLoad`: true, so a sync also runs at login and right after install.
+- `EnvironmentVariables.PATH`: launchd's default PATH is minimal, so install records the
+  directories of the `git` and `ssh` found in your shell's PATH (e.g. Homebrew git).
+- `ProcessType: Background` and `LowPriorityIO: true`.
+- stdout and stderr go to `~/Library/Logs/kauri/launchd.log`, which should normally stay
+  empty; it catches crashes.
+
+`uninstall` runs `launchctl bootout` and removes the plist. `status` reports whether the
+plist exists, whether launchd has it loaded, and its last exit status.
+
+It is a per-user LaunchAgent, not a system LaunchDaemon, so it runs as you with your SSH
+keys and config.
+
+## Logging
+
+`~/Library/Logs/kauri/kauri.log`, one line per event (Go `slog` text format): run start
+and end, each repo's result and duration, git's stderr on failure. Rotated at 5 MB,
+keeping one previous file.
+
+## TUI
+
+Built with Bubble Tea, Bubbles and Lip Gloss. The TUI is a view over the same core
+packages as the CLI and contains no sync logic of its own.
+
+**Main screen**
+
+- Header: root folder, interval, launchd job installed/loaded, last run and next
+  expected run.
+- One row per repo: key, status (coloured), last successful sync ("12 min ago"),
+  default branch and age of its latest commit.
+- Footer: key bindings.
+
+**Actions**
+
+| Key | Action |
+|---|---|
+| `s` / `S` | Sync the selected repo / all repos |
+| `a` | Add a repo |
+| `d` | Remove the selected repo (confirmation, with an option to delete files) |
+| `enter` | Details: path, URL, last error in full, a ready-to-copy `git remote add` line |
+| `l` | View the end of the log |
+| `c` | Settings: root, interval, concurrency, timeout, stale_after |
+| `i` | Install or uninstall the launchd job |
+| `q` | Quit |
+
+**Behaviour**
+
+- The TUI re-reads the state file about once a second, so a scheduled sync running in
+  the background shows up live.
+- Syncs started from the TUI run in-process and take the same lock. If a sync is
+  already running, the TUI says so instead of starting another.
+- Adding a repo suspends the TUI (`tea.ExecProcess`) and runs `kauri add <url>` in the
+  terminal, so host-key prompts and clone progress work exactly as on the command line.
+
+## Using a mirror
+
+When the origin is unavailable:
+
+```sh
+# In an existing working copy
+git remote add kauri "$(kauri path shop)"
+git fetch kauri
+
+# Or a fresh working copy
+git clone "$(kauri path shop)" shop
+```
+
+Mirrors are only ever written by Kauri. Don't push to them: the next sync overwrites
+anything that differs from the origin.
+
+## Project layout
+
+```
+cmd/kauri/          main package
+internal/repo/      URL parsing, keys, mirror paths, suffix lookup
+internal/config/    config file: load, validate, atomic save
+internal/state/     state file: load, atomic save, derived status
+internal/gitx/      running git: environment, timeouts, error classification
+internal/syncer/    clone, sync one repo, worker pool, per-host short-circuit
+internal/lock/      flock wrapper
+internal/agent/     launchd plist generation and launchctl
+internal/cli/       Cobra commands
+internal/tui/       Bubble Tea app
+```
+
+Dependencies: Cobra, Bubble Tea / Bubbles / Lip Gloss, a TOML library. Everything else
+comes from the standard library.
+
+## Testing
+
+- `repo`: table tests for URL parsing, keys and suffix matching.
+- `gitx` and `syncer`: tests against real local bare repositories used as origins via
+  `file://` URLs, with no network. Covers first clone, new commits, force-push, deleted
+  branch, deleted tag, default-branch rename, origin removed, a path that is not a git
+  repo, and timeouts.
+- Error classification: tests against captured git/SSH stderr samples.
+- `agent`: golden-file test of the generated plist; `launchctl` sits behind an
+  interface so it is not called in tests.
+- `tui`: model update tests for key actions, without rendering.
+- CI: GitHub Actions on macOS running `go vet` and `go test`.
+
+## Milestones
+
+1. **Core and CLI:** `repo`, `config`, `state`, `gitx`, `syncer`, `lock`, and the `add`,
+   `remove`, `list`, `sync`, `status`, `path`, `config` commands.
+2. **Scheduling:** `agent install/uninstall/status` and logging.
+3. **TUI.**
+4. **Polish:** README, `--json` output, error messages. Packaging (goreleaser, Homebrew
+   tap, signing) comes later, when Kauri is shared.
+
+## Possible later work
+
+- Linux support with a systemd user timer.
+- macOS notifications when a repo has been failing or stale for a while.
+- Homebrew formula with a `service` block for `brew services`.
+- Optional LFS and submodule support.
+- Disk usage per mirror in the TUI.
