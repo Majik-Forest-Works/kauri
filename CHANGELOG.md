@@ -6,6 +6,8 @@ All notable changes to Kauri are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-15
+
 The first release.
 
 ### Added
@@ -22,3 +24,6 @@ The first release.
   mirror's reflog.
 - Refusal of URLs that git could read as options, transport helpers such as `ext::`,
   and credentials in URLs.
+
+[Unreleased]: https://github.com/Majik-Forest-Works/kauri/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Majik-Forest-Works/kauri/releases/tag/v0.1.0
