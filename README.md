@@ -223,6 +223,16 @@ rm "$(command -v kauri)"
 Kauri copies git data only. Issues, merge and pull requests, wikis, CI settings,
 releases, Git LFS objects and submodules are not mirrored. It runs on macOS only.
 
+## Development
+
+```sh
+bin/ci
+```
+
+runs the same checks as CI on GitHub: formatting, `go vet`, the tests with the race
+detector, and a build. GitHub Actions runs this script too, so a local pass means CI
+passes. The design and its reasoning are in [DESIGN.md](DESIGN.md).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

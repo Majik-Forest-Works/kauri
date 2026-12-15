@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Runs Kauri's CI checks: formatting, vet, tests with the race detector, and a
+# build. GitHub Actions runs this same script, so a local pass means CI passes.
+#
+# Usage: bin/ci
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+in_actions=${GITHUB_ACTIONS:-}
+current=""
+
+step() {
+  end_step
+  current=$1
+  if [ -n "$in_actions" ]; then
+    echo "::group::$1"
+  else
+    printf '\n\033[1m==> %s\033[0m\n' "$1"
+  fi
+}
+
+end_step() {
+  if [ -n "$in_actions" ] && [ -n "$current" ]; then
+    echo "::endgroup::"
+  fi
+  current=""
+}
+
+fail() {
+  end_step
+  printf '\n\033[1;31mCI failed: %s\033[0m\n' "$1" >&2
+  exit 1
+}
+
+trap 'status=$?; if [ $status -ne 0 ] && [ -n "$current" ]; then fail "$current"; fi' EXIT
+
+step "Check formatting"
+unformatted=$(gofmt -l .)
+if [ -n "$unformatted" ]; then
+  echo "These files need gofmt (run: gofmt -w .):"
+  echo "$unformatted"
+  exit 1
+fi
+
+step "Vet"
+go vet ./...
+
+step "Test"
+go test -race ./...
+
+step "Build"
+out=$(mktemp -d)
+go build -o "$out/kauri" ./cmd/kauri
+"$out/kauri" version
+rm -rf "$out"
+
+end_step
+printf '\n\033[1;32mCI passed.\033[0m\n'
