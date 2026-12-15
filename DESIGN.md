@@ -67,7 +67,8 @@ exit behaviour (see [Locking](#locking)).
 
 ## Configuration
 
-`~/.config/kauri/config.toml` (or `$XDG_CONFIG_HOME/kauri/config.toml`):
+`~/.config/kauri/config.toml` (or `$XDG_CONFIG_HOME/kauri/config.toml`). Setting
+`KAURI_CONFIG_DIR` overrides the directory, which is useful for testing:
 
 ```toml
 root        = "~/kauri"   # where mirrors live
@@ -153,6 +154,10 @@ Steps:
 
 Git's own `gc --auto` keeps the mirror tidy; Kauri does no extra maintenance.
 
+If the origin was empty when the mirror was created, its hash format was a guess. When
+a later sync fails with "mismatched algorithms" and the mirror still has no refs, Kauri
+deletes and re-creates it. A mirror that holds any refs is never re-created.
+
 ### A run
 
 - Repos are synced by a worker pool of `concurrency` workers.
@@ -181,7 +186,9 @@ sync run, whether started by launchd, the CLI or the TUI.
    confirm the client's GitLab host key, rather than having a background sync fail.
 3. The clone goes to a temporary directory next to the final path and is renamed into
    place only on success, so a half-finished clone never looks like a mirror. A clone
-   is `git init --bare`, setting `origin` and the refspecs above, then the sync steps.
+   is `git ls-remote` to learn the origin's hash format (SHA-1 or SHA-256, from the
+   length of its object IDs), `git init --bare --object-format=<format>`, setting
+   `origin` and the refspecs above, then the sync steps.
 4. If the target path already holds a bare repository whose `origin` matches, it is
    adopted instead of cloned.
 5. Only after a successful clone is the repo written to the config.
